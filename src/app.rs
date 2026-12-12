@@ -845,7 +845,11 @@ impl RustScpApp {
                                 egui::pos2(pane_rect.left(), resp.rect.top()),
                                 egui::pos2(pane_rect.right(), resp.rect.bottom()),
                             );
-                            row_rects.push((i, row_rect, resp.rect));
+                            let hit_rect = egui::Rect::from_min_max(
+                                egui::pos2(resp.rect.left() - 22.0, resp.rect.top()),
+                                resp.rect.max,
+                            );
+                            row_rects.push((i, row_rect, hit_rect));
                             if resp.clicked() {
                                 self.remote_selected.clear();
                                 if ctrl {
@@ -1033,7 +1037,11 @@ impl RustScpApp {
                                 egui::pos2(pane_rect.left(), resp.rect.top()),
                                 egui::pos2(pane_rect.right(), resp.rect.bottom()),
                             );
-                            row_rects.push((i, row_rect, resp.rect));
+                            let hit_rect = egui::Rect::from_min_max(
+                                egui::pos2(resp.rect.left() - 22.0, resp.rect.top()),
+                                resp.rect.max,
+                            );
+                            row_rects.push((i, row_rect, hit_rect));
                             if resp.clicked() {
                                 self.local_selected.clear();
                                 if ctrl {
@@ -2110,39 +2118,72 @@ impl eframe::App for RustScpApp {
         }
 
         if let Some(drag) = self.internal_drag {
-            let (down, released, pos) = ctx.input(|i| {
+            let (down, pos, press_origin) = ctx.input(|i| {
                 (
                     i.pointer.primary_down(),
-                    i.pointer.primary_released(),
                     i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                    i.pointer.press_origin(),
                 )
             });
-            let (target_rect, label) = match drag {
-                InternalDrag::LocalToRemote => (self.remote_pane_rect, "Drop to upload →"),
-                InternalDrag::RemoteToLocal => (self.local_pane_rect, "← Drop to download"),
+            let (target_rect, count, arrow) = match drag {
+                InternalDrag::LocalToRemote => (
+                    self.remote_pane_rect,
+                    self.local_selected.len(),
+                    "→",
+                ),
+                InternalDrag::RemoteToLocal => (
+                    self.local_pane_rect,
+                    self.remote_selected.len(),
+                    "←",
+                ),
+            };
+            let dragged_far = match (pos, press_origin) {
+                (Some(p), Some(o)) => (p - o).length() > 6.0,
+                _ => false,
             };
             if let Some(p) = pos {
-                if down && target_rect.contains(p) {
+                if down && dragged_far {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                     let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
+                        egui::Order::Tooltip,
                         egui::Id::unique("internal_drop"),
                     ));
+                    if target_rect.contains(p) {
+                        painter.rect_filled(
+                            target_rect,
+                            4.0,
+                            Color32::from_rgba_unmultiplied(247, 76, 0, 22),
+                        );
+                        painter.rect_stroke(
+                            target_rect.shrink(2.0),
+                            4.0,
+                            Stroke::new(2.0, Color32::from_rgb(247, 76, 0)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let txt = if count == 1 {
+                        format!("1 item {arrow}")
+                    } else {
+                        format!("{count} items {arrow}")
+                    };
+                    let badge = egui::Rect::from_min_size(p + Vec2::new(12.0, -24.0), Vec2::new(82.0, 22.0));
+                    painter.rect_filled(badge, 4.0, Color32::from_rgb(38, 38, 42));
                     painter.rect_stroke(
-                        target_rect.shrink(2.0),
+                        badge,
                         4.0,
-                        Stroke::new(2.0, Color32::from_rgb(247, 76, 0)),
+                        Stroke::new(1.0, Color32::from_rgb(247, 76, 0)),
                         egui::StrokeKind::Inside,
                     );
                     painter.text(
-                        p + Vec2::new(14.0, -14.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        label,
-                        egui::FontId::proportional(13.0),
-                        Color32::from_rgb(255, 160, 80),
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        txt,
+                        egui::FontId::proportional(12.0),
+                        Color32::WHITE,
                     );
                 }
-                if released {
-                    if target_rect.contains(p) {
+                if !down {
+                    if dragged_far && target_rect.contains(p) {
                         match drag {
                             InternalDrag::LocalToRemote => self.upload_selected(),
                             InternalDrag::RemoteToLocal => self.download_selected(),
