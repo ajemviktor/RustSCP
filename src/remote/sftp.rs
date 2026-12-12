@@ -31,6 +31,7 @@ impl SshClient {
     pub async fn connect(site: &Site) -> Result<(Self, String)> {
         let config = Arc::new(client::Config {
             inactivity_timeout: Some(std::time::Duration::from_secs(600)),
+            keepalive_interval: Some(std::time::Duration::from_secs(30)),
             ..Default::default()
         });
         let addr = (site.host.as_str(), site.port);

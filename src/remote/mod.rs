@@ -319,7 +319,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                         remote_dir,
                         transfer_id,
                     } => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match upload_recursive(b, &local, &remote_dir, transfer_id, &ev_tx).await {
                             Ok(()) => {
                                 send(UiEvent::TransferDone {
@@ -387,7 +390,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                         local_dir,
                         transfer_id,
                     } => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match download_recursive(
                             b,
                             &remote_path,
@@ -466,7 +472,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                         }
                     }
                     RemoteCmd::Mkdir(path) => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match b.mkdir(&path).await {
                             Ok(()) => {
                                 send(UiEvent::OpDone {
@@ -475,26 +484,42 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
-                                send(UiEvent::Error(format!("Mkdir failed: {e}")));
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                } else {
+                                    send(UiEvent::Error(format!("Mkdir failed: {e}")));
+                                }
                             }
                         }
                     }
                     RemoteCmd::Rename { from, to } => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match b.rename(&from, &to).await {
                             Ok(()) => {
                                 send(UiEvent::OpDone {
                                     refresh_remote: true,
-                                    message: format!("Renamed to {to}"),
+                                    message: format!("Moved to {to}"),
                                 });
                             }
                             Err(e) => {
-                                send(UiEvent::Error(format!("Rename failed: {e}")));
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                } else {
+                                    send(UiEvent::Error(format!("Rename failed: {e}")));
+                                }
                             }
                         }
                     }
                     RemoteCmd::Delete { path, is_dir } => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         let res = if is_dir {
                             b.delete_dir(&path).await
                         } else {
@@ -508,12 +533,20 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
-                                send(UiEvent::Error(format!("Delete failed: {e}")));
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                } else {
+                                    send(UiEvent::Error(format!("Delete failed: {e}")));
+                                }
                             }
                         }
                     }
                     RemoteCmd::Chmod { path, mode } => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match b.chmod(&path, mode).await {
                             Ok(()) => {
                                 send(UiEvent::OpDone {
@@ -522,7 +555,12 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
-                                send(UiEvent::Error(format!("chmod failed: {e}")));
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                } else {
+                                    send(UiEvent::Error(format!("chmod failed: {e}")));
+                                }
                             }
                         }
                     }

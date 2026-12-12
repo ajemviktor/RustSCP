@@ -35,10 +35,12 @@ enum Dialog {
         dirty: bool,
     },
     RemoteMkdir(String),
+    RemoteNewFile(String),
     RemoteRename { from: String, name: String },
     RemoteChmod { path: String, mode: String },
     RemoteDelete { path: String, is_dir: bool, name: String },
     LocalMkdir(String),
+    LocalNewFile(String),
     LocalRename { from: PathBuf, name: String },
     LocalDelete { path: PathBuf, name: String },
 }
@@ -81,6 +83,10 @@ pub struct RustScpApp {
     internal_drag: Option<InternalDrag>,
     local_pane_rect: egui::Rect,
     remote_pane_rect: egui::Rect,
+    local_up_rect: egui::Rect,
+    remote_up_rect: egui::Rect,
+    local_folder_rects: Vec<(String, egui::Rect)>,
+    remote_folder_rects: Vec<(String, egui::Rect)>,
     watcher: EditWatcher,
     last_watch_poll: Instant,
 }
@@ -136,6 +142,10 @@ impl RustScpApp {
             internal_drag: None,
             local_pane_rect: egui::Rect::NOTHING,
             remote_pane_rect: egui::Rect::NOTHING,
+            local_up_rect: egui::Rect::NOTHING,
+            remote_up_rect: egui::Rect::NOTHING,
+            local_folder_rects: Vec::new(),
+            remote_folder_rects: Vec::new(),
             watcher: EditWatcher::new(),
             last_watch_poll: Instant::now(),
         };
@@ -777,10 +787,42 @@ impl RustScpApp {
         });
     }
 
+    fn move_local_selected(&mut self, dest_dir: &Path) {
+        let mut indices: Vec<usize> = self.local_selected.iter().copied().collect();
+        indices.sort();
+        for idx in indices {
+            let Some(e) = self.local_entries.get(idx) else { continue };
+            let from = self.local_dir.join(&e.name);
+            let to = dest_dir.join(&e.name);
+            if from != to {
+                if let Err(err) = fs::rename(&from, &to) {
+                    self.set_status(format!("Move failed: {err}"), true);
+                }
+            }
+        }
+        self.refresh_local();
+    }
+
+    fn move_remote_selected(&mut self, dest_dir: &str) {
+        let mut indices: Vec<usize> = self.remote_selected.iter().copied().collect();
+        indices.sort();
+        for idx in indices {
+            let Some(e) = self.remote_entries.get(idx) else { continue };
+            let from = join_remote(&self.remote_dir, &e.name);
+            let to = join_remote(dest_dir, &e.name);
+            if from != to {
+                let _ = self.cmd_tx.send(RemoteCmd::Rename { from, to });
+            }
+        }
+    }
+
     fn render_local_pane(&mut self, ui: &mut egui::Ui) {
+        self.local_folder_rects.clear();
         ui.horizontal(|ui| {
             ui.label(RichText::new("LOCAL").strong().color(Color32::from_gray(175)));
-            if icon_button(ui, true, NavIcon::Up, "Up").clicked() {
+            let up_resp = icon_button(ui, true, NavIcon::Up, "Up (drop here to move up)");
+            self.local_up_rect = up_resp.rect;
+            if up_resp.clicked() {
                 if let Some(p) = self.local_dir.parent().map(|p| p.to_path_buf()) {
                     self.local_dir = p;
                     self.refresh_local();
@@ -849,6 +891,9 @@ impl RustScpApp {
                                 egui::pos2(resp.rect.left() - 22.0, resp.rect.top()),
                                 resp.rect.max,
                             );
+                            if e.is_dir {
+                                self.local_folder_rects.push((e.name.clone(), row_rect));
+                            }
                             row_rects.push((i, row_rect, hit_rect));
                             if resp.clicked() {
                                 self.remote_selected.clear();
@@ -938,8 +983,32 @@ impl RustScpApp {
             );
         }
 
+        let mut ctx_local_new_file = false;
+        let bg_local = ui.interact(
+            pane_rect,
+            ui.scope_id().with("local_bg_ctx"),
+            egui::Sense::click(),
+        );
+        bg_local.context_menu(|ui| {
+            if ui.button("New directory").clicked() {
+                ctx_mkdir = true;
+                ui.close();
+            }
+            if ui.button("New text file").clicked() {
+                ctx_local_new_file = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                ctx_refresh = true;
+                ui.close();
+            }
+        });
+
         if ctx_mkdir {
             self.dialog = Dialog::LocalMkdir(String::new());
+        } else if ctx_local_new_file {
+            self.dialog = Dialog::LocalNewFile(String::new());
         } else if ctx_refresh {
             self.refresh_local();
         } else if let Some((action, i)) = ctx_action {
@@ -972,10 +1041,13 @@ impl RustScpApp {
     }
 
     fn render_remote_pane(&mut self, ui: &mut egui::Ui) {
+        self.remote_folder_rects.clear();
         let connected = self.connected_label.is_some();
         ui.horizontal(|ui| {
             ui.label(RichText::new("REMOTE").strong().color(Color32::from_gray(175)));
-            if icon_button(ui, connected, NavIcon::Up, "Up").clicked() {
+            let up_resp = icon_button(ui, connected, NavIcon::Up, "Up (drop here to move up)");
+            self.remote_up_rect = up_resp.rect;
+            if up_resp.clicked() {
                 let p = parent_remote(&self.remote_dir);
                 let _ = self.cmd_tx.send(RemoteCmd::List(p));
             }
@@ -1041,6 +1113,9 @@ impl RustScpApp {
                                 egui::pos2(resp.rect.left() - 22.0, resp.rect.top()),
                                 resp.rect.max,
                             );
+                            if e.is_dir {
+                                self.remote_folder_rects.push((e.name.clone(), row_rect));
+                            }
                             row_rects.push((i, row_rect, hit_rect));
                             if resp.clicked() {
                                 self.local_selected.clear();
@@ -1158,8 +1233,32 @@ impl RustScpApp {
             );
         }
 
+        let mut ctx_remote_new_file = false;
+        let bg_remote = ui.interact(
+            pane_rect,
+            ui.scope_id().with("remote_bg_ctx"),
+            egui::Sense::click(),
+        );
+        bg_remote.context_menu(|ui| {
+            if ui.button("New directory").clicked() {
+                ctx_mkdir = true;
+                ui.close();
+            }
+            if ui.button("New text file").clicked() {
+                ctx_remote_new_file = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                ctx_refresh = true;
+                ui.close();
+            }
+        });
+
         if ctx_mkdir {
             self.dialog = Dialog::RemoteMkdir(String::new());
+        } else if ctx_remote_new_file {
+            self.dialog = Dialog::RemoteNewFile(String::new());
         } else if ctx_refresh {
             self.refresh_remote();
         } else if let Some((action, i)) = ctx_action {
@@ -1618,6 +1717,77 @@ impl RustScpApp {
                 }
                 if !open {
                     close = true;
+                }
+            }
+            Dialog::RemoteNewFile(name) => {
+                let mut create_name: Option<String> = None;
+                egui::Window::new("New Remote File")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("config.yml")
+                                .desired_width(220.0),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
+                                create_name = Some(name.trim().to_string());
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if let Some(fname) = create_name {
+                    let remote_path = join_remote(&self.remote_dir, &fname);
+                    let tmp = self.watcher.temp_path_for(&remote_path);
+                    let _ = fs::write(&tmp, b"");
+                    let id = self.next_id();
+                    self.transfers.push(TransferItem {
+                        id,
+                        label: fname,
+                        direction: TransferDir::Upload,
+                        done: 0,
+                        total: 0,
+                        status: TransferStatus::Running,
+                    });
+                    let _ = self.cmd_tx.send(RemoteCmd::UploadFileExact {
+                        local: tmp,
+                        remote_path,
+                        transfer_id: id,
+                    });
+                }
+            }
+            Dialog::LocalNewFile(name) => {
+                let mut created = false;
+                egui::Window::new("New Local File")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("notes.txt")
+                                .desired_width(220.0),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
+                                let _ = fs::write(self.local_dir.join(name.trim()), b"");
+                                created = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if created {
+                    self.refresh_local();
                 }
             }
             Dialog::RemoteMkdir(name) => {
@@ -2142,13 +2312,48 @@ impl eframe::App for RustScpApp {
                 _ => false,
             };
             if let Some(p) = pos {
+                let up_target = match drag {
+                    InternalDrag::LocalToRemote if self.local_up_rect.contains(p) => Some("up_local"),
+                    InternalDrag::RemoteToLocal if self.remote_up_rect.contains(p) => Some("up_remote"),
+                    _ => None,
+                };
+                let folder_target = match drag {
+                    InternalDrag::LocalToRemote => self
+                        .local_folder_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(p))
+                        .map(|(n, r)| ("local_dir", n.clone(), *r)),
+                    InternalDrag::RemoteToLocal => self
+                        .remote_folder_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(p))
+                        .map(|(n, r)| ("remote_dir", n.clone(), *r)),
+                };
                 if down && dragged_far {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                     let painter = ctx.layer_painter(egui::LayerId::new(
                         egui::Order::Tooltip,
                         egui::Id::unique("internal_drop"),
                     ));
-                    if target_rect.contains(p) {
+                    if up_target.is_some() {
+                        let r = match drag {
+                            InternalDrag::LocalToRemote => self.local_up_rect,
+                            InternalDrag::RemoteToLocal => self.remote_up_rect,
+                        };
+                        painter.rect_stroke(
+                            r.expand(2.0),
+                            4.0,
+                            Stroke::new(2.0, Color32::from_rgb(247, 76, 0)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if let Some((_, _, r)) = &folder_target {
+                        painter.rect_stroke(
+                            *r,
+                            3.0,
+                            Stroke::new(1.5, Color32::from_rgb(247, 76, 0)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if target_rect.contains(p) {
                         painter.rect_filled(
                             target_rect,
                             4.0,
@@ -2161,12 +2366,19 @@ impl eframe::App for RustScpApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let txt = if count == 1 {
+                    let txt = if up_target.is_some() {
+                        "Move to ↑".to_string()
+                    } else if let Some((_, name, _)) = &folder_target {
+                        format!("→ {name}")
+                    } else if count == 1 {
                         format!("1 item {arrow}")
                     } else {
                         format!("{count} items {arrow}")
                     };
-                    let badge = egui::Rect::from_min_size(p + Vec2::new(12.0, -24.0), Vec2::new(82.0, 22.0));
+                    let badge = egui::Rect::from_min_size(
+                        p + Vec2::new(12.0, -24.0),
+                        Vec2::new((txt.len() as f32 * 7.2 + 18.0).max(76.0), 22.0),
+                    );
                     painter.rect_filled(badge, 4.0, Color32::from_rgb(38, 38, 42));
                     painter.rect_stroke(
                         badge,
@@ -2183,10 +2395,25 @@ impl eframe::App for RustScpApp {
                     );
                 }
                 if !down {
-                    if dragged_far && target_rect.contains(p) {
-                        match drag {
-                            InternalDrag::LocalToRemote => self.upload_selected(),
-                            InternalDrag::RemoteToLocal => self.download_selected(),
+                    if dragged_far {
+                        if let Some("up_local") = up_target {
+                            if let Some(parent) = self.local_dir.parent().map(|x| x.to_path_buf()) {
+                                self.move_local_selected(&parent);
+                            }
+                        } else if let Some("up_remote") = up_target {
+                            let parent = parent_remote(&self.remote_dir);
+                            self.move_remote_selected(&parent);
+                        } else if let Some(("local_dir", name, _)) = folder_target {
+                            let dest = self.local_dir.join(name);
+                            self.move_local_selected(&dest);
+                        } else if let Some(("remote_dir", name, _)) = folder_target {
+                            let dest = join_remote(&self.remote_dir, &name);
+                            self.move_remote_selected(&dest);
+                        } else if target_rect.contains(p) {
+                            match drag {
+                                InternalDrag::LocalToRemote => self.upload_selected(),
+                                InternalDrag::RemoteToLocal => self.download_selected(),
+                            }
                         }
                     }
                     self.internal_drag = None;
