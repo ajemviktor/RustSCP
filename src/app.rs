@@ -81,6 +81,8 @@ pub struct RustScpApp {
     custom_editor: String,
     pending_editors: HashMap<String, EditorChoice>,
     internal_drag: Option<InternalDrag>,
+    internal_drag_origin: Option<egui::Pos2>,
+    internal_drag_active: bool,
     local_pane_rect: egui::Rect,
     remote_pane_rect: egui::Rect,
     local_up_rect: egui::Rect,
@@ -140,6 +142,8 @@ impl RustScpApp {
             custom_editor: String::new(),
             pending_editors: HashMap::new(),
             internal_drag: None,
+            internal_drag_origin: None,
+            internal_drag_active: false,
             local_pane_rect: egui::Rect::NOTHING,
             remote_pane_rect: egui::Rect::NOTHING,
             local_up_rect: egui::Rect::NOTHING,
@@ -219,7 +223,7 @@ impl RustScpApp {
         }
     }
 
-    fn upload_selected(&mut self) {
+    fn upload_selected_to(&mut self, remote_dest: &str) {
         if self.connected_label.is_none() || self.local_selected.is_empty() {
             return;
         }
@@ -245,13 +249,18 @@ impl RustScpApp {
             });
             let _ = self.cmd_tx.send(RemoteCmd::Upload {
                 local,
-                remote_dir: self.remote_dir.clone(),
+                remote_dir: remote_dest.to_string(),
                 transfer_id: id,
             });
         }
     }
 
-    fn download_selected(&mut self) {
+    fn upload_selected(&mut self) {
+        let dest = self.remote_dir.clone();
+        self.upload_selected_to(&dest);
+    }
+
+    fn download_selected_to(&mut self, local_dest: &Path) {
         if self.connected_label.is_none() || self.remote_selected.is_empty() {
             return;
         }
@@ -278,10 +287,15 @@ impl RustScpApp {
             let _ = self.cmd_tx.send(RemoteCmd::Download {
                 remote_path,
                 is_dir,
-                local_dir: self.local_dir.clone(),
+                local_dir: local_dest.to_path_buf(),
                 transfer_id: id,
             });
         }
+    }
+
+    fn download_selected(&mut self) {
+        let dest = self.local_dir.clone();
+        self.download_selected_to(&dest);
     }
 
     fn edit_remote_selected(&mut self, override_choice: Option<EditorChoice>) {
@@ -2309,11 +2323,10 @@ impl eframe::App for RustScpApp {
         }
 
         if let Some(drag) = self.internal_drag {
-            let (down, pos, press_origin) = ctx.input(|i| {
+            let (down, pos) = ctx.input(|i| {
                 (
                     i.pointer.primary_down(),
                     i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
-                    i.pointer.press_origin(),
                 )
             });
             let (target_rect, count, arrow) = match drag {
@@ -2328,17 +2341,24 @@ impl eframe::App for RustScpApp {
                     "←",
                 ),
             };
-            let dragged_far = match (pos, press_origin) {
-                (Some(p), Some(o)) => (p - o).length() > 6.0,
-                _ => false,
-            };
             if let Some(p) = pos {
+                if self.internal_drag_origin.is_none() {
+                    self.internal_drag_origin = Some(p);
+                }
+                if down {
+                    if let Some(o) = self.internal_drag_origin {
+                        if (p - o).length() > 6.0 {
+                            self.internal_drag_active = true;
+                        }
+                    }
+                }
+                let dragged_far = self.internal_drag_active;
                 let up_target = match drag {
                     InternalDrag::LocalToRemote if self.local_up_rect.contains(p) => Some("up_local"),
                     InternalDrag::RemoteToLocal if self.remote_up_rect.contains(p) => Some("up_remote"),
                     _ => None,
                 };
-                let folder_target = match drag {
+                let same_folder = match drag {
                     InternalDrag::LocalToRemote => self
                         .local_folder_rects
                         .iter()
@@ -2350,6 +2370,20 @@ impl eframe::App for RustScpApp {
                         .find(|(_, r)| r.contains(p))
                         .map(|(n, r)| ("remote_dir", n.clone(), *r)),
                 };
+                let cross_folder = match drag {
+                    InternalDrag::LocalToRemote => self
+                        .remote_folder_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(p))
+                        .map(|(n, r)| ("up_into_remote", n.clone(), *r)),
+                    InternalDrag::RemoteToLocal => self
+                        .local_folder_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(p))
+                        .map(|(n, r)| ("dl_into_local", n.clone(), *r)),
+                };
+                let folder_target = cross_folder.or(same_folder);
+
                 if down && dragged_far {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -2389,8 +2423,12 @@ impl eframe::App for RustScpApp {
                     }
                     let txt = if up_target.is_some() {
                         "Move to ↑".to_string()
-                    } else if let Some((_, name, _)) = &folder_target {
-                        format!("→ {name}")
+                    } else if let Some((kind, name, _)) = &folder_target {
+                        match *kind {
+                            "up_into_remote" => format!("Upload → {name}"),
+                            "dl_into_local" => format!("Download → {name}"),
+                            _ => format!("Move → {name}"),
+                        }
                     } else if count == 1 {
                         format!("1 item {arrow}")
                     } else {
@@ -2424,12 +2462,26 @@ impl eframe::App for RustScpApp {
                         } else if let Some("up_remote") = up_target {
                             let parent = parent_remote(&self.remote_dir);
                             self.move_remote_selected(&parent);
-                        } else if let Some(("local_dir", name, _)) = folder_target {
-                            let dest = self.local_dir.join(name);
-                            self.move_local_selected(&dest);
-                        } else if let Some(("remote_dir", name, _)) = folder_target {
-                            let dest = join_remote(&self.remote_dir, &name);
-                            self.move_remote_selected(&dest);
+                        } else if let Some((kind, name, _)) = folder_target {
+                            match kind {
+                                "local_dir" => {
+                                    let dest = self.local_dir.join(name);
+                                    self.move_local_selected(&dest);
+                                }
+                                "remote_dir" => {
+                                    let dest = join_remote(&self.remote_dir, &name);
+                                    self.move_remote_selected(&dest);
+                                }
+                                "up_into_remote" => {
+                                    let dest = join_remote(&self.remote_dir, &name);
+                                    self.upload_selected_to(&dest);
+                                }
+                                "dl_into_local" => {
+                                    let dest = self.local_dir.join(name);
+                                    self.download_selected_to(&dest);
+                                }
+                                _ => {}
+                            }
                         } else if target_rect.contains(p) {
                             match drag {
                                 InternalDrag::LocalToRemote => self.upload_selected(),
@@ -2438,9 +2490,13 @@ impl eframe::App for RustScpApp {
                         }
                     }
                     self.internal_drag = None;
+                    self.internal_drag_origin = None;
+                    self.internal_drag_active = false;
                 }
             } else if !down {
                 self.internal_drag = None;
+                self.internal_drag_origin = None;
+                self.internal_drag_active = false;
             }
         }
 
