@@ -1357,6 +1357,18 @@ impl RustScpApp {
     fn render_dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
 
+        if !matches!(self.dialog, Dialog::None) {
+            let screen = ctx.content_rect();
+            let bp = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("modal_dim"),
+            ));
+            bp.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+        }
+
         match &mut self.dialog {
             Dialog::None => {}
             Dialog::Help => {
@@ -1449,6 +1461,7 @@ impl RustScpApp {
                 let mut open = true;
                 let mut save_it = false;
                 egui::Window::new("Editor Settings")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
@@ -1513,6 +1526,7 @@ impl RustScpApp {
                 let mut open = true;
                 let mut save_it = false;
                 egui::Window::new("Edit Site")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
@@ -1605,6 +1619,7 @@ impl RustScpApp {
                 let mut open = true;
                 let mut save_it = false;
                 egui::Window::new("Display Name")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
@@ -1655,6 +1670,7 @@ impl RustScpApp {
                 };
                 egui::Window::new(title)
                     .id(egui::Id::unique("builtin_editor_win"))
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(true)
@@ -1790,6 +1806,7 @@ impl RustScpApp {
             }
             Dialog::RemoteMkdir(name) => {
                 egui::Window::new("New Remote Directory")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1808,6 +1825,7 @@ impl RustScpApp {
             }
             Dialog::RemoteRename { from, name } => {
                 egui::Window::new("Rename Remote")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1829,6 +1847,7 @@ impl RustScpApp {
             }
             Dialog::RemoteChmod { path, mode } => {
                 egui::Window::new("Chmod (octal)")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1852,6 +1871,7 @@ impl RustScpApp {
             }
             Dialog::RemoteDelete { path, is_dir, name } => {
                 egui::Window::new("Delete Remote")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1873,6 +1893,7 @@ impl RustScpApp {
             Dialog::LocalMkdir(name) => {
                 let mut created = false;
                 egui::Window::new("New Local Directory")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1895,6 +1916,7 @@ impl RustScpApp {
             Dialog::LocalRename { from, name } => {
                 let mut renamed = false;
                 egui::Window::new("Rename Local")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -1919,6 +1941,7 @@ impl RustScpApp {
             Dialog::LocalDelete { path, name } => {
                 let mut deleted = false;
                 egui::Window::new("Delete Local")
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
