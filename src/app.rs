@@ -1,0 +1,1736 @@
+use crate::models::{
+    format_mode, format_size, format_time, join_remote, parent_remote, FileEntry, Protocol,
+    RemoteCmd, Site, TransferDir, TransferItem, TransferStatus, UiEvent,
+};
+use crate::remote;
+use crate::storage;
+use crate::watcher::EditWatcher;
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
+
+enum Dialog {
+    None,
+    EditSite { idx: usize, draft: Site },
+    RenameSite { idx: usize, name: String },
+    Editor {
+        remote_path: String,
+        local_path: PathBuf,
+        content: String,
+        dirty: bool,
+    },
+    RemoteMkdir(String),
+    RemoteRename { from: String, name: String },
+    RemoteChmod { path: String, mode: String },
+    RemoteDelete { path: String, is_dir: bool, name: String },
+    LocalMkdir(String),
+    LocalRename { from: PathBuf, name: String },
+    LocalDelete { path: PathBuf, name: String },
+}
+
+pub struct RustScpApp {
+    cmd_tx: Sender<RemoteCmd>,
+    ev_rx: Receiver<UiEvent>,
+
+    quick: Site,
+    sites: Vec<Site>,
+    site_menu_idx: Option<usize>,
+
+    connected_label: Option<String>,
+    connecting: bool,
+
+    local_dir: PathBuf,
+    local_dir_input: String,
+    local_entries: Vec<FileEntry>,
+    local_selected: HashSet<usize>,
+    local_drag_start: Option<egui::Pos2>,
+
+    remote_dir: String,
+    remote_dir_input: String,
+    remote_entries: Vec<FileEntry>,
+    remote_selected: HashSet<usize>,
+    remote_drag_start: Option<egui::Pos2>,
+
+    transfers: Vec<TransferItem>,
+    next_transfer_id: u64,
+    status: String,
+    status_error: bool,
+
+    dialog: Dialog,
+    split_ratio: f32,
+    use_builtin_editor: bool,
+    pending_builtin_open: bool,
+    watcher: EditWatcher,
+    last_watch_poll: Instant,
+}
+
+impl RustScpApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_dark_theme(&cc.egui_ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        remote::spawn_worker(cmd_rx, ev_tx, cc.egui_ctx.clone());
+
+        let local_dir = directories::UserDirs::new()
+            .map(|u| u.home_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let local_dir_input = local_dir.to_string_lossy().to_string();
+        let sites = storage::load_sites();
+
+        let mut app = Self {
+            cmd_tx,
+            ev_rx,
+            quick: Site::default(),
+            sites,
+            site_menu_idx: None,
+            connected_label: None,
+            connecting: false,
+            local_dir,
+            local_dir_input,
+            local_entries: Vec::new(),
+            local_selected: HashSet::new(),
+            local_drag_start: None,
+            remote_dir: "/".to_string(),
+            remote_dir_input: "/".to_string(),
+            remote_entries: Vec::new(),
+            remote_selected: HashSet::new(),
+            remote_drag_start: None,
+            transfers: Vec::new(),
+            next_transfer_id: 1,
+            status: "Ready".to_string(),
+            status_error: false,
+            dialog: Dialog::None,
+            split_ratio: 0.5,
+            use_builtin_editor: false,
+            pending_builtin_open: false,
+            watcher: EditWatcher::new(),
+            last_watch_poll: Instant::now(),
+        };
+        app.refresh_local();
+        app
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.status = msg.into();
+        self.status_error = is_err;
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        id
+    }
+
+    fn connect_site(&mut self, site: Site) {
+        if site.host.trim().is_empty() {
+            self.set_status("Host is required", true);
+            return;
+        }
+        self.connecting = true;
+        self.set_status(format!("Connecting to {}:{}...", site.host, site.port), false);
+        let _ = self.cmd_tx.send(RemoteCmd::Connect(site));
+    }
+
+    fn disconnect(&mut self) {
+        self.watcher.clear();
+        let _ = self.cmd_tx.send(RemoteCmd::Disconnect);
+    }
+
+    fn refresh_local(&mut self) {
+        let mut entries = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.local_dir) {
+            for item in rd.flatten() {
+                let Ok(meta) = item.metadata() else { continue };
+                let name = item.file_name().to_string_lossy().to_string();
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64);
+                let mode = Some(meta.permissions().mode());
+                entries.push(FileEntry {
+                    name,
+                    is_dir,
+                    size,
+                    modified,
+                    mode,
+                });
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        self.local_entries = entries;
+        self.local_selected.clear();
+        self.local_dir_input = self.local_dir.to_string_lossy().to_string();
+    }
+
+    fn refresh_remote(&mut self) {
+        if self.connected_label.is_some() {
+            let _ = self.cmd_tx.send(RemoteCmd::List(self.remote_dir.clone()));
+        }
+    }
+
+    fn upload_selected(&mut self) {
+        if self.connected_label.is_none() || self.local_selected.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = self.local_selected.iter().copied().collect();
+        indices.sort();
+        for idx in indices {
+            let Some((name, size)) = self
+                .local_entries
+                .get(idx)
+                .map(|e| (e.name.clone(), e.size))
+            else {
+                continue;
+            };
+            let local = self.local_dir.join(&name);
+            let id = self.next_id();
+            self.transfers.push(TransferItem {
+                id,
+                label: name,
+                direction: TransferDir::Upload,
+                done: 0,
+                total: size,
+                status: TransferStatus::Running,
+            });
+            let _ = self.cmd_tx.send(RemoteCmd::Upload {
+                local,
+                remote_dir: self.remote_dir.clone(),
+                transfer_id: id,
+            });
+        }
+    }
+
+    fn download_selected(&mut self) {
+        if self.connected_label.is_none() || self.remote_selected.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = self.remote_selected.iter().copied().collect();
+        indices.sort();
+        for idx in indices {
+            let Some((name, is_dir, size)) = self
+                .remote_entries
+                .get(idx)
+                .map(|e| (e.name.clone(), e.is_dir, e.size))
+            else {
+                continue;
+            };
+            let remote_path = join_remote(&self.remote_dir, &name);
+            let id = self.next_id();
+            self.transfers.push(TransferItem {
+                id,
+                label: name,
+                direction: TransferDir::Download,
+                done: 0,
+                total: size,
+                status: TransferStatus::Running,
+            });
+            let _ = self.cmd_tx.send(RemoteCmd::Download {
+                remote_path,
+                is_dir,
+                local_dir: self.local_dir.clone(),
+                transfer_id: id,
+            });
+        }
+    }
+
+    fn edit_remote_selected(&mut self, force_builtin: Option<bool>) {
+        if self.connected_label.is_none() {
+            return;
+        }
+        let Some(&idx) = self.remote_selected.iter().next() else { return };
+        let Some((name, is_dir, size)) = self
+            .remote_entries
+            .get(idx)
+            .map(|e| (e.name.clone(), e.is_dir, e.size))
+        else {
+            return;
+        };
+        if is_dir {
+            return;
+        }
+        self.pending_builtin_open = force_builtin.unwrap_or(self.use_builtin_editor);
+        let remote_path = join_remote(&self.remote_dir, &name);
+        let local_path = self.watcher.temp_path_for(&remote_path);
+        let id = self.next_id();
+        self.transfers.push(TransferItem {
+            id,
+            label: name,
+            direction: TransferDir::Download,
+            done: 0,
+            total: size,
+            status: TransferStatus::Running,
+        });
+        let _ = self.cmd_tx.send(RemoteCmd::DownloadToExact {
+            remote_path,
+            local_path,
+            open_after: true,
+            transfer_id: id,
+        });
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            match ev {
+                UiEvent::Connected { label, cwd } => {
+                    self.connecting = false;
+                    self.connected_label = Some(label.clone());
+                    self.remote_dir = cwd.clone();
+                    self.remote_dir_input = cwd;
+                    self.set_status(format!("Connected: {label}"), false);
+                }
+                UiEvent::Disconnected => {
+                    self.connecting = false;
+                    self.connected_label = None;
+                    self.remote_entries.clear();
+                    self.remote_selected.clear();
+                    self.set_status("Disconnected", false);
+                }
+                UiEvent::Listed { path, entries } => {
+                    self.remote_dir = path.clone();
+                    self.remote_dir_input = path;
+                    self.remote_entries = entries;
+                    self.remote_selected.clear();
+                }
+                UiEvent::TransferProgress {
+                    id,
+                    label,
+                    direction,
+                    done,
+                    total,
+                } => {
+                    if let Some(t) = self.transfers.iter_mut().find(|x| x.id == id) {
+                        t.done = done;
+                        t.total = total;
+                    } else {
+                        self.transfers.push(TransferItem {
+                            id,
+                            label,
+                            direction,
+                            done,
+                            total,
+                            status: TransferStatus::Running,
+                        });
+                    }
+                }
+                UiEvent::TransferDone {
+                    id,
+                    refresh_remote,
+                    refresh_local,
+                } => {
+                    if let Some(t) = self.transfers.iter_mut().find(|x| x.id == id) {
+                        t.done = t.total;
+                        t.status = TransferStatus::Done;
+                    }
+                    if refresh_remote {
+                        self.refresh_remote();
+                    }
+                    if refresh_local {
+                        self.refresh_local();
+                    }
+                    if self.transfers.len() > 20 {
+                        self.transfers.retain(|t| matches!(t.status, TransferStatus::Running));
+                    }
+                }
+                UiEvent::TransferError { id, error } => {
+                    if let Some(t) = self.transfers.iter_mut().find(|x| x.id == id) {
+                        t.status = TransferStatus::Error(error.clone());
+                    }
+                    self.set_status(error, true);
+                }
+                UiEvent::EditReady {
+                    local_path,
+                    remote_path,
+                } => {
+                    let open_builtin = self.pending_builtin_open;
+                    self.pending_builtin_open = false;
+                    if open_builtin {
+                        let content = fs::read_to_string(&local_path)
+                            .unwrap_or_else(|e| format!("Error reading file: {e}"));
+                        self.dialog = Dialog::Editor {
+                            remote_path: remote_path.clone(),
+                            local_path,
+                            content,
+                            dirty: false,
+                        };
+                        self.set_status(format!("Editing {remote_path} (built-in)"), false);
+                    } else {
+                        self.watcher.track(local_path.clone(), remote_path.clone());
+                        if let Err(e) = open::that(&local_path) {
+                            self.set_status(format!("Open failed: {e}"), true);
+                        } else {
+                            self.set_status(
+                                format!("Editing {remote_path} (auto-upload on save)"),
+                                false,
+                            );
+                        }
+                    }
+                }
+                UiEvent::OpDone {
+                    refresh_remote,
+                    message,
+                } => {
+                    self.set_status(message, false);
+                    if refresh_remote {
+                        self.refresh_remote();
+                    }
+                }
+                UiEvent::Error(e) => {
+                    self.connecting = false;
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
+    fn poll_watcher(&mut self) {
+        if self.connected_label.is_none() || self.watcher.is_empty() {
+            return;
+        }
+        if self.last_watch_poll.elapsed().as_millis() < 700 {
+            return;
+        }
+        self.last_watch_poll = Instant::now();
+        for (local_path, remote_path) in self.watcher.poll_changed() {
+            let id = self.next_id();
+            let size = fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+            self.transfers.push(TransferItem {
+                id,
+                label: format!("↻ {}", remote_path.rsplit('/').next().unwrap_or("file")),
+                direction: TransferDir::Upload,
+                done: 0,
+                total: size,
+                status: TransferStatus::Running,
+            });
+            let _ = self.cmd_tx.send(RemoteCmd::UploadFileExact {
+                local: local_path,
+                remote_path,
+                transfer_id: id,
+            });
+        }
+    }
+
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let prev = self.quick.protocol;
+            egui::ComboBox::from_id_salt("proto")
+                .width(68.0)
+                .selected_text(self.quick.protocol.label())
+                .show_ui(ui, |ui| {
+                    for p in Protocol::ALL {
+                        ui.selectable_value(&mut self.quick.protocol, p, p.label());
+                    }
+                });
+            if prev != self.quick.protocol && self.quick.port == prev.default_port() {
+                self.quick.port = self.quick.protocol.default_port();
+            }
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.quick.host)
+                    .hint_text("host")
+                    .desired_width(240.0),
+            );
+            let mut port_str = self.quick.port.to_string();
+            if ui
+                .add(egui::TextEdit::singleline(&mut port_str).desired_width(52.0))
+                .changed()
+            {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    self.quick.port = p;
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.quick.username)
+                    .hint_text("user")
+                    .desired_width(180.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.quick.password)
+                    .hint_text("password")
+                    .password(true)
+                    .desired_width(140.0),
+            );
+
+            if self.connected_label.is_some() {
+                if ui.button("Disconnect").clicked() {
+                    self.disconnect();
+                }
+            } else if ui
+                .add_enabled(!self.connecting, egui::Button::new("Connect"))
+                .clicked()
+            {
+                let site = self.quick.clone();
+                self.connect_site(site);
+            }
+
+            let drop_resp = ui.button("▾");
+
+            let mut connect_now: Option<Site> = None;
+            let mut rename_target: Option<(usize, String)> = None;
+            let mut edit_target: Option<(usize, Site)> = None;
+            let mut delete_idx: Option<usize> = None;
+
+            egui::Popup::menu(&drop_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(240.0);
+                    if ui.button("Save current").clicked() {
+                        if !self.quick.host.trim().is_empty() {
+                            self.sites.push(self.quick.clone());
+                            if let Err(e) = storage::save_sites(&self.sites) {
+                                self.set_status(format!("Save failed: {e}"), true);
+                            } else {
+                                self.set_status("Saved to sites.json", false);
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Clear fields").clicked() {
+                        self.quick = Site::default();
+                        ui.close();
+                    }
+                    ui.separator();
+
+                    if self.sites.is_empty() {
+                        ui.label(RichText::new("No saved sites").weak().italics());
+                    } else {
+                        for (i, s) in self.sites.iter().enumerate() {
+                            let info = if !s.username.is_empty() {
+                                format!(
+                                    "{}://{}:{} ({})",
+                                    s.protocol.label().to_lowercase(),
+                                    s.host,
+                                    s.port,
+                                    s.username
+                                )
+                            } else {
+                                format!(
+                                    "{}://{}:{}",
+                                    s.protocol.label().to_lowercase(),
+                                    s.host,
+                                    s.port
+                                )
+                            };
+                            let label = if !s.name.trim().is_empty() {
+                                format!("{}  —  {}", s.name, info)
+                            } else {
+                                info
+                            };
+                            ui.horizontal(|ui| {
+                                let resp = ui.button(label);
+                                if resp.clicked() {
+                                    connect_now = Some(s.clone());
+                                    self.site_menu_idx = None;
+                                    ui.close();
+                                }
+                                if resp.secondary_clicked() {
+                                    self.site_menu_idx = if self.site_menu_idx == Some(i) {
+                                        None
+                                    } else {
+                                        Some(i)
+                                    };
+                                }
+                                ui.menu_button("⋮", |ui| {
+                                    if ui.button("Display name").clicked() {
+                                        rename_target = Some((i, s.name.clone()));
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        edit_target = Some((i, s.clone()));
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        delete_idx = Some(i);
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                });
+                                if self.site_menu_idx == Some(i) {
+                                    if ui.small_button("Display name").clicked() {
+                                        rename_target = Some((i, s.name.clone()));
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                    if ui.small_button("Edit").clicked() {
+                                        edit_target = Some((i, s.clone()));
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        delete_idx = Some(i);
+                                        self.site_menu_idx = None;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+
+            if let Some(i) = delete_idx {
+                self.sites.remove(i);
+                let _ = storage::save_sites(&self.sites);
+                self.set_status("Deleted saved site", false);
+            }
+            if let Some((idx, name)) = rename_target {
+                self.dialog = Dialog::RenameSite { idx, name };
+            }
+            if let Some((idx, draft)) = edit_target {
+                self.dialog = Dialog::EditSite { idx, draft };
+            }
+            if let Some(site) = connect_now {
+                self.quick = site.clone();
+                self.connect_site(site);
+            }
+        });
+    }
+
+    fn render_local_pane(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("LOCAL").strong().color(Color32::from_gray(175)));
+            if icon_button(ui, true, NavIcon::Up, "Up").clicked() {
+                if let Some(p) = self.local_dir.parent().map(|p| p.to_path_buf()) {
+                    self.local_dir = p;
+                    self.refresh_local();
+                }
+            }
+            if icon_button(ui, true, NavIcon::Refresh, "Refresh").clicked() {
+                self.refresh_local();
+            }
+            if icon_button(ui, true, NavIcon::Home, "Home").clicked() {
+                if let Some(u) = directories::UserDirs::new() {
+                    self.local_dir = u.home_dir().to_path_buf();
+                    self.refresh_local();
+                }
+            }
+            let avail = (ui.available_width() - 8.0).max(80.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.local_dir_input).desired_width(avail),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let p = PathBuf::from(self.local_dir_input.trim());
+                if p.is_dir() {
+                    self.local_dir = p;
+                    self.refresh_local();
+                }
+            }
+        });
+
+        ui.separator();
+
+        let pane_rect = ui.available_rect_before_wrap();
+        let mut open_dir: Option<String> = None;
+        let mut do_upload = false;
+        let mut ctx_action: Option<(&str, usize)> = None;
+        let mut ctx_mkdir = false;
+        let mut ctx_refresh = false;
+        let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
+            Vec::with_capacity(self.local_entries.len());
+        let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        egui::ScrollArea::vertical()
+            .id_salt("local_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("local_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing([12.0, 3.0])
+                    .min_col_width(50.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").weak());
+                        ui.label(RichText::new("Size").weak());
+                        ui.label(RichText::new("Modified").weak());
+                        ui.end_row();
+
+                        let connected = self.connected_label.is_some();
+                        for (i, e) in self.local_entries.iter().enumerate() {
+                            let selected = self.local_selected.contains(&i);
+                            let resp = ui.horizontal(|ui| {
+                                draw_entry_icon(ui, e.is_dir, &e.name);
+                                ui.selectable_label(selected, &e.name)
+                            }).inner;
+                            let row_rect = egui::Rect::from_min_max(
+                                egui::pos2(pane_rect.left(), resp.rect.top()),
+                                egui::pos2(pane_rect.right(), resp.rect.bottom()),
+                            );
+                            row_rects.push((i, row_rect, resp.rect));
+                            if resp.clicked() {
+                                self.remote_selected.clear();
+                                if ctrl {
+                                    if !self.local_selected.insert(i) {
+                                        self.local_selected.remove(&i);
+                                    }
+                                } else {
+                                    self.local_selected.clear();
+                                    self.local_selected.insert(i);
+                                }
+                            } else if resp.secondary_clicked() && !selected {
+                                self.remote_selected.clear();
+                                self.local_selected.clear();
+                                self.local_selected.insert(i);
+                            }
+                            if resp.double_clicked() {
+                                if e.is_dir {
+                                    open_dir = Some(e.name.clone());
+                                } else {
+                                    self.local_selected.clear();
+                                    self.local_selected.insert(i);
+                                    do_upload = true;
+                                }
+                            }
+                            resp.context_menu(|ui| {
+                                if e.is_dir && ui.button("Open").clicked() {
+                                    open_dir = Some(e.name.clone());
+                                    ui.close();
+                                }
+                                if connected && ui.button("Upload →").clicked() {
+                                    ctx_action = Some(("upload", i));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("New directory").clicked() {
+                                    ctx_mkdir = true;
+                                    ui.close();
+                                }
+                                if ui.button("Rename").clicked() {
+                                    ctx_action = Some(("rename", i));
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    ctx_action = Some(("delete", i));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Refresh").clicked() {
+                                    ctx_refresh = true;
+                                    ui.close();
+                                }
+                            });
+                            let sz = if e.is_dir {
+                                "-".to_string()
+                            } else {
+                                format_size(e.size)
+                            };
+                            ui.label(RichText::new(sz).weak().monospace());
+                            ui.label(RichText::new(format_time(e.modified)).weak().monospace());
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        handle_drag_select(
+            ui,
+            pane_rect,
+            &row_rects,
+            &mut self.local_selected,
+            &mut self.remote_selected,
+            &mut self.local_drag_start,
+        );
+
+        if ctx_mkdir {
+            self.dialog = Dialog::LocalMkdir(String::new());
+        } else if ctx_refresh {
+            self.refresh_local();
+        } else if let Some((action, i)) = ctx_action {
+            match action {
+                "upload" => self.upload_selected(),
+                "rename" => {
+                    if let Some(e) = self.local_entries.get(i) {
+                        self.dialog = Dialog::LocalRename {
+                            from: self.local_dir.join(&e.name),
+                            name: e.name.clone(),
+                        };
+                    }
+                }
+                "delete" => {
+                    if let Some(e) = self.local_entries.get(i) {
+                        self.dialog = Dialog::LocalDelete {
+                            path: self.local_dir.join(&e.name),
+                            name: e.name.clone(),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(name) = open_dir {
+            self.local_dir = self.local_dir.join(name);
+            self.refresh_local();
+        } else if do_upload {
+            self.upload_selected();
+        }
+    }
+
+    fn render_remote_pane(&mut self, ui: &mut egui::Ui) {
+        let connected = self.connected_label.is_some();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("REMOTE").strong().color(Color32::from_gray(175)));
+            if icon_button(ui, connected, NavIcon::Up, "Up").clicked() {
+                let p = parent_remote(&self.remote_dir);
+                let _ = self.cmd_tx.send(RemoteCmd::List(p));
+            }
+            if icon_button(ui, connected, NavIcon::Refresh, "Refresh").clicked() {
+                self.refresh_remote();
+            }
+            let avail = (ui.available_width() - 8.0).max(80.0);
+            let resp = ui.add_enabled(
+                connected,
+                egui::TextEdit::singleline(&mut self.remote_dir_input).desired_width(avail),
+            );
+            if connected && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let p = self.remote_dir_input.trim().to_string();
+                let _ = self.cmd_tx.send(RemoteCmd::List(p));
+            }
+        });
+
+        ui.separator();
+
+        if !connected {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Not connected").weak());
+            });
+            return;
+        }
+
+        let pane_rect = ui.available_rect_before_wrap();
+        let mut open_dir: Option<String> = None;
+        let mut do_edit = false;
+        let mut ctx_action: Option<(&str, usize)> = None;
+        let mut ctx_mkdir = false;
+        let mut ctx_refresh = false;
+        let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
+            Vec::with_capacity(self.remote_entries.len());
+        let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        egui::ScrollArea::vertical()
+            .id_salt("remote_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("remote_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([12.0, 3.0])
+                    .min_col_width(44.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").weak());
+                        ui.label(RichText::new("Size").weak());
+                        ui.label(RichText::new("Perm").weak());
+                        ui.label(RichText::new("Modified").weak());
+                        ui.end_row();
+
+                        for (i, e) in self.remote_entries.iter().enumerate() {
+                            let selected = self.remote_selected.contains(&i);
+                            let resp = ui.horizontal(|ui| {
+                                draw_entry_icon(ui, e.is_dir, &e.name);
+                                ui.selectable_label(selected, &e.name)
+                            }).inner;
+                            let row_rect = egui::Rect::from_min_max(
+                                egui::pos2(pane_rect.left(), resp.rect.top()),
+                                egui::pos2(pane_rect.right(), resp.rect.bottom()),
+                            );
+                            row_rects.push((i, row_rect, resp.rect));
+                            if resp.clicked() {
+                                self.local_selected.clear();
+                                if ctrl {
+                                    if !self.remote_selected.insert(i) {
+                                        self.remote_selected.remove(&i);
+                                    }
+                                } else {
+                                    self.remote_selected.clear();
+                                    self.remote_selected.insert(i);
+                                }
+                            } else if resp.secondary_clicked() && !selected {
+                                self.local_selected.clear();
+                                self.remote_selected.clear();
+                                self.remote_selected.insert(i);
+                            }
+                            if resp.double_clicked() {
+                                if e.is_dir {
+                                    open_dir = Some(join_remote(&self.remote_dir, &e.name));
+                                } else {
+                                    self.remote_selected.clear();
+                                    self.remote_selected.insert(i);
+                                    do_edit = true;
+                                }
+                            }
+                            resp.context_menu(|ui| {
+                                if e.is_dir {
+                                    if ui.button("Open").clicked() {
+                                        open_dir = Some(join_remote(&self.remote_dir, &e.name));
+                                        ui.close();
+                                    }
+                                } else {
+                                    if ui.button("Open / Edit").clicked() {
+                                        ctx_action = Some(("edit_default", i));
+                                        ui.close();
+                                    }
+                                    if ui.button("Open with built-in editor").clicked() {
+                                        ctx_action = Some(("edit_builtin", i));
+                                        ui.close();
+                                    }
+                                    if ui.button("Open with system editor").clicked() {
+                                        ctx_action = Some(("edit_system", i));
+                                        ui.close();
+                                    }
+                                    ui.menu_button("Default editor", |ui| {
+                                        if ui
+                                            .selectable_label(!self.use_builtin_editor, "System (Linux)")
+                                            .clicked()
+                                        {
+                                            self.use_builtin_editor = false;
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .selectable_label(self.use_builtin_editor, "Built-in")
+                                            .clicked()
+                                        {
+                                            self.use_builtin_editor = true;
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                if ui.button("← Download").clicked() {
+                                    ctx_action = Some(("download", i));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("New directory").clicked() {
+                                    ctx_mkdir = true;
+                                    ui.close();
+                                }
+                                if ui.button("Rename").clicked() {
+                                    ctx_action = Some(("rename", i));
+                                    ui.close();
+                                }
+                                if ui.button("Chmod").clicked() {
+                                    ctx_action = Some(("chmod", i));
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    ctx_action = Some(("delete", i));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Refresh").clicked() {
+                                    ctx_refresh = true;
+                                    ui.close();
+                                }
+                            });
+                            let sz = if e.is_dir {
+                                "-".to_string()
+                            } else {
+                                format_size(e.size)
+                            };
+                            ui.label(RichText::new(sz).weak().monospace());
+                            ui.label(RichText::new(format_mode(e.mode)).weak().monospace());
+                            ui.label(RichText::new(format_time(e.modified)).weak().monospace());
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        handle_drag_select(
+            ui,
+            pane_rect,
+            &row_rects,
+            &mut self.remote_selected,
+            &mut self.local_selected,
+            &mut self.remote_drag_start,
+        );
+
+        if ctx_mkdir {
+            self.dialog = Dialog::RemoteMkdir(String::new());
+        } else if ctx_refresh {
+            self.refresh_remote();
+        } else if let Some((action, i)) = ctx_action {
+            match action {
+                "download" => self.download_selected(),
+                "edit_default" => self.edit_remote_selected(None),
+                "edit_builtin" => self.edit_remote_selected(Some(true)),
+                "edit_system" => self.edit_remote_selected(Some(false)),
+                "rename" => {
+                    if let Some(e) = self.remote_entries.get(i) {
+                        self.dialog = Dialog::RemoteRename {
+                            from: join_remote(&self.remote_dir, &e.name),
+                            name: e.name.clone(),
+                        };
+                    }
+                }
+                "chmod" => {
+                    if let Some(e) = self.remote_entries.get(i) {
+                        self.dialog = Dialog::RemoteChmod {
+                            path: join_remote(&self.remote_dir, &e.name),
+                            mode: e
+                                .mode
+                                .map(|m| format!("{:o}", m & 0o7777))
+                                .unwrap_or_else(|| "644".to_string()),
+                        };
+                    }
+                }
+                "delete" => {
+                    if let Some(e) = self.remote_entries.get(i) {
+                        self.dialog = Dialog::RemoteDelete {
+                            path: join_remote(&self.remote_dir, &e.name),
+                            is_dir: e.is_dir,
+                            name: e.name.clone(),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(path) = open_dir {
+            let _ = self.cmd_tx.send(RemoteCmd::List(path));
+        } else if do_edit {
+            self.edit_remote_selected(None);
+        }
+    }
+
+    fn render_bottom_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let col = if self.status_error {
+                Color32::from_rgb(235, 95, 95)
+            } else {
+                Color32::from_gray(175)
+            };
+            ui.label(RichText::new(&self.status).color(col).small());
+
+            if let Some(t) = self
+                .transfers
+                .iter()
+                .rev()
+                .find(|x| matches!(x.status, TransferStatus::Running))
+                .or_else(|| self.transfers.last())
+            {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let frac = if t.total > 0 {
+                        (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+                    } else if matches!(t.status, TransferStatus::Done) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let arrow = match t.direction {
+                        TransferDir::Upload => "↑",
+                        TransferDir::Download => "↓",
+                    };
+                    let text = match &t.status {
+                        TransferStatus::Running => format!(
+                            "{arrow} {} {}/{}",
+                            t.label,
+                            format_size(t.done),
+                            format_size(t.total)
+                        ),
+                        TransferStatus::Done => format!("✓ {arrow} {}", t.label),
+                        TransferStatus::Error(e) => format!("✗ {}: {e}", t.label),
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(240.0)
+                            .text(text),
+                    );
+                });
+            }
+        });
+    }
+
+    fn render_dialogs(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+
+        match &mut self.dialog {
+            Dialog::None => {}
+            Dialog::EditSite { idx, draft } => {
+                let mut open = true;
+                let mut save_it = false;
+                egui::Window::new("Edit Site")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("edit_site_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Name");
+                                ui.text_edit_singleline(&mut draft.name);
+                                ui.end_row();
+                                ui.label("Protocol");
+                                let prev = draft.protocol;
+                                egui::ComboBox::from_id_salt("edit_site_proto")
+                                    .selected_text(draft.protocol.label())
+                                    .show_ui(ui, |ui| {
+                                        for p in Protocol::ALL {
+                                            ui.selectable_value(&mut draft.protocol, p, p.label());
+                                        }
+                                    });
+                                if prev != draft.protocol && draft.port == prev.default_port() {
+                                    draft.port = draft.protocol.default_port();
+                                }
+                                ui.end_row();
+                                ui.label("Host");
+                                ui.text_edit_singleline(&mut draft.host);
+                                ui.end_row();
+                                ui.label("Port");
+                                let mut p = draft.port.to_string();
+                                if ui.text_edit_singleline(&mut p).changed() {
+                                    if let Ok(v) = p.parse::<u16>() {
+                                        draft.port = v;
+                                    }
+                                }
+                                ui.end_row();
+                                ui.label("User");
+                                ui.text_edit_singleline(&mut draft.username);
+                                ui.end_row();
+                                ui.label("Password");
+                                ui.add(egui::TextEdit::singleline(&mut draft.password).password(true));
+                                ui.end_row();
+                                if draft.protocol.is_ssh() {
+                                    ui.label("SSH Key");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.key_path)
+                                                .desired_width(150.0),
+                                        );
+                                        if ui.small_button("...").clicked() {
+                                            if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                                draft.key_path = f.to_string_lossy().to_string();
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("Passphrase");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.key_passphrase)
+                                            .password(true),
+                                    );
+                                    ui.end_row();
+                                }
+                                ui.label("Remote Dir");
+                                ui.text_edit_singleline(&mut draft.remote_path);
+                                ui.end_row();
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                save_it = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if save_it {
+                    if let Some(slot) = self.sites.get_mut(*idx) {
+                        *slot = draft.clone();
+                        let _ = storage::save_sites(&self.sites);
+                        self.set_status("Updated saved site", false);
+                    }
+                }
+                if !open {
+                    close = true;
+                }
+            }
+            Dialog::RenameSite { idx, name } => {
+                let mut open = true;
+                let mut save_it = false;
+                egui::Window::new("Display Name")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("e.g. MC Server")
+                                .desired_width(220.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            save_it = true;
+                            close = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                save_it = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if save_it {
+                    if let Some(slot) = self.sites.get_mut(*idx) {
+                        slot.name = name.trim().to_string();
+                        let _ = storage::save_sites(&self.sites);
+                        self.set_status("Updated display name", false);
+                    }
+                }
+                if !open {
+                    close = true;
+                }
+            }
+            Dialog::Editor {
+                remote_path,
+                local_path,
+                content,
+                dirty,
+            } => {
+                let mut open = true;
+                let mut save_now = false;
+                let title = if *dirty {
+                    format!("* {} — Editor", remote_path)
+                } else {
+                    format!("{} — Editor", remote_path)
+                };
+                egui::Window::new(title)
+                    .id(egui::Id::unique("builtin_editor_win"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size(Vec2::new(780.0, 520.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Save (Ctrl+S)").clicked() {
+                                save_now = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                            ui.label(RichText::new(remote_path.as_str()).weak().small());
+                        });
+                        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+                            save_now = true;
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("builtin_editor_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let resp = ui.add_sized(
+                                    ui.available_size(),
+                                    egui::TextEdit::multiline(content)
+                                        .code_editor()
+                                        .lock_focus(true),
+                                );
+                                if resp.changed() {
+                                    *dirty = true;
+                                }
+                            });
+                    });
+                if save_now {
+                    let rp = remote_path.clone();
+                    let lp = local_path.clone();
+                    let len = content.len() as u64;
+                    if let Err(e) = fs::write(lp.as_path(), content.as_bytes()) {
+                        self.set_status(format!("Save failed: {e}"), true);
+                    } else {
+                        *dirty = false;
+                        let id = self.next_id();
+                        self.transfers.push(TransferItem {
+                            id,
+                            label: format!("↑ {}", rp.rsplit('/').next().unwrap_or("file")),
+                            direction: TransferDir::Upload,
+                            done: 0,
+                            total: len,
+                            status: TransferStatus::Running,
+                        });
+                        let _ = self.cmd_tx.send(RemoteCmd::UploadFileExact {
+                            local: lp,
+                            remote_path: rp.clone(),
+                            transfer_id: id,
+                        });
+                        self.set_status(format!("Saved & uploading {rp}"), false);
+                    }
+                }
+                if !open {
+                    close = true;
+                }
+            }
+            Dialog::RemoteMkdir(name) => {
+                egui::Window::new("New Remote Directory")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.text_edit_singleline(name);
+                        ui.horizontal(|ui| {
+                            if ui.button("Create").clicked() && !name.trim().is_empty() {
+                                let path = join_remote(&self.remote_dir, name.trim());
+                                let _ = self.cmd_tx.send(RemoteCmd::Mkdir(path));
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            }
+            Dialog::RemoteRename { from, name } => {
+                egui::Window::new("Rename Remote")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.text_edit_singleline(name);
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() && !name.trim().is_empty() {
+                                let to = join_remote(&parent_remote(from), name.trim());
+                                let _ = self.cmd_tx.send(RemoteCmd::Rename {
+                                    from: from.clone(),
+                                    to,
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            }
+            Dialog::RemoteChmod { path, mode } => {
+                egui::Window::new("Chmod (octal)")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(path.as_str());
+                        ui.text_edit_singleline(mode);
+                        ui.horizontal(|ui| {
+                            if ui.button("Apply").clicked() {
+                                if let Ok(m) = u32::from_str_radix(mode.trim(), 8) {
+                                    let _ = self.cmd_tx.send(RemoteCmd::Chmod {
+                                        path: path.clone(),
+                                        mode: m,
+                                    });
+                                    close = true;
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            }
+            Dialog::RemoteDelete { path, is_dir, name } => {
+                egui::Window::new("Delete Remote")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(format!("Delete '{name}'?"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Delete").clicked() {
+                                let _ = self.cmd_tx.send(RemoteCmd::Delete {
+                                    path: path.clone(),
+                                    is_dir: *is_dir,
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            }
+            Dialog::LocalMkdir(name) => {
+                let mut created = false;
+                egui::Window::new("New Local Directory")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.text_edit_singleline(name);
+                        ui.horizontal(|ui| {
+                            if ui.button("Create").clicked() && !name.trim().is_empty() {
+                                let _ = fs::create_dir_all(self.local_dir.join(name.trim()));
+                                created = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if created {
+                    self.refresh_local();
+                }
+            }
+            Dialog::LocalRename { from, name } => {
+                let mut renamed = false;
+                egui::Window::new("Rename Local")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.text_edit_singleline(name);
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() && !name.trim().is_empty() {
+                                if let Some(parent) = from.parent() {
+                                    let _ = fs::rename(from.as_path(), parent.join(name.trim()));
+                                }
+                                renamed = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if renamed {
+                    self.refresh_local();
+                }
+            }
+            Dialog::LocalDelete { path, name } => {
+                let mut deleted = false;
+                egui::Window::new("Delete Local")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(format!("Delete '{name}'?"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Delete").clicked() {
+                                if path.is_dir() {
+                                    let _ = fs::remove_dir_all(path.as_path());
+                                } else {
+                                    let _ = fs::remove_file(path.as_path());
+                                }
+                                deleted = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if deleted {
+                    self.refresh_local();
+                }
+            }
+        }
+
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+}
+
+fn handle_drag_select(
+    ui: &egui::Ui,
+    pane_rect: egui::Rect,
+    row_rects: &[(usize, egui::Rect, egui::Rect)],
+    selected: &mut HashSet<usize>,
+    other_selected: &mut HashSet<usize>,
+    drag_start: &mut Option<egui::Pos2>,
+) {
+    let (primary_pressed, primary_down, pos, ctrl) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            i.modifiers.ctrl || i.modifiers.command,
+        )
+    });
+
+    if primary_pressed {
+        if let Some(p) = pos {
+            if pane_rect.contains(p) {
+                *drag_start = Some(p);
+                let hit_text = row_rects.iter().any(|&(_, _, tr)| tr.contains(p));
+                if !hit_text && !ctrl {
+                    selected.clear();
+                    other_selected.clear();
+                }
+            }
+        }
+    }
+
+    if let Some(start) = *drag_start {
+        if primary_down {
+            if let Some(cur) = pos {
+                if (cur - start).length() > 6.0 {
+                    let sel_rect = egui::Rect::from_two_pos(start, cur).intersect(pane_rect);
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        sel_rect,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(160, 165, 175, 42),
+                    );
+                    painter.rect_stroke(
+                        sel_rect,
+                        2.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(185, 190, 200, 140)),
+                        egui::StrokeKind::Inside,
+                    );
+                    other_selected.clear();
+                    selected.clear();
+                    for &(idx, r, _) in row_rects {
+                        if r.intersects(sel_rect) {
+                            selected.insert(idx);
+                        }
+                    }
+                }
+            }
+        } else {
+            *drag_start = None;
+        }
+    }
+}
+
+enum NavIcon {
+    Up,
+    Refresh,
+    Home,
+}
+
+fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: NavIcon, tooltip: &str) -> egui::Response {
+    let size = Vec2::new(26.0, 22.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let bg = if !enabled {
+        Color32::from_rgb(24, 24, 24)
+    } else if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(56, 56, 56)
+    } else if resp.hovered() {
+        Color32::from_rgb(44, 44, 44)
+    } else {
+        Color32::from_rgb(32, 32, 32)
+    };
+    let fg = if enabled {
+        if resp.hovered() {
+            Color32::from_rgb(240, 240, 240)
+        } else {
+            Color32::from_rgb(200, 200, 205)
+        }
+    } else {
+        Color32::from_rgb(85, 85, 90)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, bg);
+    p.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgb(52, 52, 52)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let s = Stroke::new(1.6, fg);
+    match icon {
+        NavIcon::Up => {
+            p.line_segment([egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 4.5)], s);
+            p.line_segment([egui::pos2(c.x - 4.0, c.y - 0.5), egui::pos2(c.x, c.y - 4.8)], s);
+            p.line_segment([egui::pos2(c.x + 4.0, c.y - 0.5), egui::pos2(c.x, c.y - 4.8)], s);
+        }
+        NavIcon::Refresh => {
+            let r = 4.8;
+            let n = 20;
+            let start = -0.55_f32;
+            let end = start + std::f32::consts::TAU * 0.78;
+            let mut pts = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let a = start + (i as f32 / n as f32) * (end - start);
+                pts.push(egui::pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(egui::Shape::line(pts, s));
+            let tip = egui::pos2(c.x + r * start.cos(), c.y + r * start.sin());
+            let dir = Vec2::new(-start.sin(), start.cos());
+            let nrm = Vec2::new(start.cos(), start.sin());
+            let tri = vec![
+                tip + dir * 2.2,
+                tip - dir * 2.4 + nrm * 2.6,
+                tip - dir * 2.4 - nrm * 2.6,
+            ];
+            p.add(egui::Shape::convex_polygon(tri, fg, Stroke::NONE));
+        }
+        NavIcon::Home => {
+            p.line_segment([egui::pos2(c.x - 5.2, c.y + 0.2), egui::pos2(c.x, c.y - 4.8)], s);
+            p.line_segment([egui::pos2(c.x + 5.2, c.y + 0.2), egui::pos2(c.x, c.y - 4.8)], s);
+            p.line_segment([egui::pos2(c.x - 3.6, c.y - 0.2), egui::pos2(c.x - 3.6, c.y + 4.8)], s);
+            p.line_segment([egui::pos2(c.x + 3.6, c.y - 0.2), egui::pos2(c.x + 3.6, c.y + 4.8)], s);
+            p.line_segment([egui::pos2(c.x - 3.6, c.y + 4.8), egui::pos2(c.x + 3.6, c.y + 4.8)], s);
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn draw_entry_icon(ui: &mut egui::Ui, is_dir: bool, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 14.0), egui::Sense::hover());
+    let p = ui.painter();
+    if is_dir {
+        let color = Color32::from_rgb(96, 165, 250);
+        let tab = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 2.0),
+            Vec2::new(6.0, 3.0),
+        );
+        let body = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
+            Vec2::new(13.0, 8.5),
+        );
+        p.rect_filled(tab, 1.0, color);
+        p.rect_filled(body, 1.8, color);
+    } else {
+        let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+        let accent = match ext.as_str() {
+            "yml" | "yaml" | "json" | "toml" | "ini" | "cfg" | "properties" => {
+                Color32::from_rgb(224, 175, 104)
+            }
+            "db" | "sqlite" | "sqlite3" | "db-shm" | "db-wal" => {
+                Color32::from_rgb(176, 130, 214)
+            }
+            "jar" | "zip" | "tar" | "gz" | "xz" | "7z" => Color32::from_rgb(220, 125, 95),
+            "sh" | "py" | "rs" | "js" | "ts" | "php" | "html" | "css" => {
+                Color32::from_rgb(120, 195, 140)
+            }
+            _ => Color32::from_rgb(150, 150, 156),
+        };
+        let l = rect.left() + 2.5;
+        let r = rect.left() + 13.0;
+        let t = rect.top() + 1.0;
+        let b = rect.top() + 13.0;
+        let f = 3.5;
+        let outline = vec![
+            egui::pos2(l, t),
+            egui::pos2(r - f, t),
+            egui::pos2(r, t + f),
+            egui::pos2(r, b),
+            egui::pos2(l, b),
+        ];
+        p.add(egui::Shape::convex_polygon(
+            outline.clone(),
+            Color32::from_rgb(30, 30, 32),
+            Stroke::new(1.1, accent),
+        ));
+        p.line_segment(
+            [egui::pos2(r - f, t), egui::pos2(r - f, t + f)],
+            Stroke::new(1.0, accent),
+        );
+        p.line_segment(
+            [egui::pos2(r - f, t + f), egui::pos2(r, t + f)],
+            Stroke::new(1.0, accent),
+        );
+    }
+}
+
+impl eframe::App for RustScpApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        self.poll_watcher();
+
+        let ctx = ui.ctx().clone();
+        if self.connecting
+            || !self.watcher.is_empty()
+            || self
+                .transfers
+                .iter()
+                .any(|t| matches!(t.status, TransferStatus::Running))
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(16, 16, 16))
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ui, |ui| {
+                self.render_top_bar(ui);
+            });
+
+        egui::Panel::bottom("bottom_bar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(16, 16, 16))
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                self.render_bottom_bar(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(20, 20, 20))
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ui, |ui| {
+                let total = ui.available_rect_before_wrap();
+                let gap = 10.0;
+                let sep_x = (total.left() + total.width() * self.split_ratio)
+                    .clamp(total.left() + 180.0, total.right() - 180.0);
+                let handle_rect = egui::Rect::from_center_size(
+                    egui::pos2(sep_x, total.center().y),
+                    Vec2::new(gap, total.height()),
+                );
+                let handle_resp = ui.interact(
+                    handle_rect,
+                    ui.scope_id().with("split_handle"),
+                    egui::Sense::drag(),
+                );
+                if handle_resp.hovered() || handle_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if handle_resp.dragged() && total.width() > 0.0 {
+                    let delta = handle_resp.drag_delta().x;
+                    self.split_ratio =
+                        (self.split_ratio + delta / total.width()).clamp(0.18, 0.82);
+                }
+
+                let left_rect = egui::Rect::from_min_max(
+                    total.min,
+                    egui::pos2(sep_x - gap * 0.5, total.bottom()),
+                );
+                let right_rect = egui::Rect::from_min_max(
+                    egui::pos2(sep_x + gap * 0.5, total.top()),
+                    total.max,
+                );
+
+                let line_col = if handle_resp.hovered() || handle_resp.dragged() {
+                    Color32::from_rgb(120, 120, 130)
+                } else {
+                    Color32::from_rgb(48, 48, 48)
+                };
+                ui.painter().line_segment(
+                    [egui::pos2(sep_x, total.top()), egui::pos2(sep_x, total.bottom())],
+                    Stroke::new(1.0, line_col),
+                );
+
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(left_rect).id_salt("local_pane"),
+                    |ui| self.render_local_pane(ui),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(right_rect).id_salt("remote_pane"),
+                    |ui| self.render_remote_pane(ui),
+                );
+            });
+
+        self.render_dialogs(&ctx);
+    }
+}
+
+fn apply_dark_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.global_style()).clone();
+    style.interaction.selectable_labels = false;
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(22, 22, 22);
+    visuals.panel_fill = Color32::from_rgb(20, 20, 20);
+    visuals.faint_bg_color = Color32::from_rgb(26, 26, 26);
+    visuals.extreme_bg_color = Color32::from_rgb(12, 12, 12);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(44, 44, 44));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 30, 30);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(50, 50, 50));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 42, 42);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 52, 52);
+    visuals.selection.bg_fill = Color32::from_rgb(62, 62, 68);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(175, 175, 185));
+    style.visuals = visuals;
+    ctx.set_global_style(style);
+}

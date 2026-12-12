@@ -1,0 +1,19 @@
+[package]
+name = "rustscp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "fs", "net", "time", "sync"] }
+russh = "0.66"
+russh-sftp = "4"
+suppaftp = { version = "13", features = ["tokio-async-native-tls"] }
+directories = "6"
+open = "5"
+rfd = "0.17"
+chrono = "0.4"
+anyhow = "1"
+
