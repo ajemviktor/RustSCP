@@ -30,7 +30,7 @@ pub struct SshClient {
 impl SshClient {
     pub async fn connect(site: &Site) -> Result<(Self, String)> {
         let config = Arc::new(client::Config {
-            inactivity_timeout: Some(std::time::Duration::from_secs(60)),
+            inactivity_timeout: Some(std::time::Duration::from_secs(600)),
             ..Default::default()
         });
         let addr = (site.host.as_str(), site.port);

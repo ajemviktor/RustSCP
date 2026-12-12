@@ -52,6 +52,7 @@ pub struct RustScpApp {
     site_menu_idx: Option<usize>,
 
     connected_label: Option<String>,
+    connected_at: Option<Instant>,
     connecting: bool,
     last_site: Option<Site>,
 
@@ -101,6 +102,7 @@ impl RustScpApp {
             sites,
             site_menu_idx: None,
             connected_label: None,
+            connected_at: None,
             connecting: false,
             last_site: None,
             local_dir,
@@ -335,6 +337,7 @@ impl RustScpApp {
                 UiEvent::Connected { label, cwd } => {
                     self.connecting = false;
                     self.connected_label = Some(label.clone());
+                    self.connected_at = Some(Instant::now());
                     self.remote_dir = cwd.clone();
                     self.remote_dir_input = cwd;
                     self.set_status(format!("Connected: {label}"), false);
@@ -342,6 +345,7 @@ impl RustScpApp {
                 UiEvent::Disconnected => {
                     self.connecting = false;
                     self.connected_label = None;
+                    self.connected_at = None;
                     self.remote_entries.clear();
                     self.remote_selected.clear();
                     self.set_status("Disconnected", false);
@@ -461,6 +465,7 @@ impl RustScpApp {
                 UiEvent::SessionExpired(reason) => {
                     self.connecting = false;
                     self.connected_label = None;
+                    self.connected_at = None;
                     self.dialog = Dialog::SessionExpired(reason.clone());
                     self.set_status(format!("Session expired: {reason}"), true);
                 }
@@ -1860,6 +1865,18 @@ impl eframe::App for RustScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.poll_watcher();
+
+        if let Some(started) = self.connected_at {
+            if started.elapsed().as_secs() >= 600 {
+                self.connected_at = None;
+                self.connected_label = None;
+                self.watcher.clear();
+                let _ = self.cmd_tx.send(RemoteCmd::Disconnect);
+                self.dialog =
+                    Dialog::SessionExpired("10 perces munkamenet lejárt".to_string());
+                self.set_status("Session expired (10 min limit)", true);
+            }
+        }
 
         let ctx = ui.ctx().clone();
         if self.connecting
