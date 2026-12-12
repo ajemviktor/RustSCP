@@ -6,15 +6,25 @@ use crate::remote;
 use crate::storage;
 use crate::watcher::EditWatcher;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorChoice {
+    System,
+    BuiltIn,
+    Custom,
+}
+
 enum Dialog {
     None,
+    Help,
+    EditorPrefs(String),
     EditSite { idx: usize, draft: Site },
     RenameSite { idx: usize, name: String },
     Editor {
@@ -62,8 +72,9 @@ pub struct RustScpApp {
 
     dialog: Dialog,
     split_ratio: f32,
-    use_builtin_editor: bool,
-    pending_builtin_open: bool,
+    editor_choice: EditorChoice,
+    custom_editor: String,
+    pending_editors: HashMap<String, EditorChoice>,
     watcher: EditWatcher,
     last_watch_poll: Instant,
 }
@@ -105,8 +116,9 @@ impl RustScpApp {
             status_error: false,
             dialog: Dialog::None,
             split_ratio: 0.5,
-            use_builtin_editor: false,
-            pending_builtin_open: false,
+            editor_choice: EditorChoice::System,
+            custom_editor: String::new(),
+            pending_editors: HashMap::new(),
             watcher: EditWatcher::new(),
             last_watch_poll: Instant::now(),
         };
@@ -244,7 +256,7 @@ impl RustScpApp {
         }
     }
 
-    fn edit_remote_selected(&mut self, force_builtin: Option<bool>) {
+    fn edit_remote_selected(&mut self, override_choice: Option<EditorChoice>) {
         if self.connected_label.is_none() {
             return;
         }
@@ -259,8 +271,14 @@ impl RustScpApp {
         if is_dir {
             return;
         }
-        self.pending_builtin_open = force_builtin.unwrap_or(self.use_builtin_editor);
+        let choice = override_choice.unwrap_or(self.editor_choice);
+        if choice == EditorChoice::Custom && self.custom_editor.trim().is_empty() {
+            self.dialog = Dialog::EditorPrefs(self.custom_editor.clone());
+            self.set_status("Set a custom editor command first", true);
+            return;
+        }
         let remote_path = join_remote(&self.remote_dir, &name);
+        self.pending_editors.insert(remote_path.clone(), choice);
         let local_path = self.watcher.temp_path_for(&remote_path);
         let id = self.next_id();
         self.transfers.push(TransferItem {
@@ -277,6 +295,34 @@ impl RustScpApp {
             open_after: true,
             transfer_id: id,
         });
+    }
+
+    fn upload_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.connected_label.is_none() {
+            self.set_status("Connect before dropping files", true);
+            return;
+        }
+        for local in paths {
+            let name = local
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let size = fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
+            let id = self.next_id();
+            self.transfers.push(TransferItem {
+                id,
+                label: name,
+                direction: TransferDir::Upload,
+                done: 0,
+                total: size,
+                status: TransferStatus::Running,
+            });
+            let _ = self.cmd_tx.send(RemoteCmd::Upload {
+                local,
+                remote_dir: self.remote_dir.clone(),
+                transfer_id: id,
+            });
+        }
     }
 
     fn drain_events(&mut self) {
@@ -352,27 +398,50 @@ impl RustScpApp {
                     local_path,
                     remote_path,
                 } => {
-                    let open_builtin = self.pending_builtin_open;
-                    self.pending_builtin_open = false;
-                    if open_builtin {
-                        let content = fs::read_to_string(&local_path)
-                            .unwrap_or_else(|e| format!("Error reading file: {e}"));
-                        self.dialog = Dialog::Editor {
-                            remote_path: remote_path.clone(),
-                            local_path,
-                            content,
-                            dirty: false,
-                        };
-                        self.set_status(format!("Editing {remote_path} (built-in)"), false);
-                    } else {
-                        self.watcher.track(local_path.clone(), remote_path.clone());
-                        if let Err(e) = open::that(&local_path) {
-                            self.set_status(format!("Open failed: {e}"), true);
-                        } else {
-                            self.set_status(
-                                format!("Editing {remote_path} (auto-upload on save)"),
-                                false,
-                            );
+                    let choice = self
+                        .pending_editors
+                        .remove(&remote_path)
+                        .unwrap_or(self.editor_choice);
+                    match choice {
+                        EditorChoice::BuiltIn => match fs::read_to_string(&local_path) {
+                            Ok(content) => {
+                                self.dialog = Dialog::Editor {
+                                    remote_path: remote_path.clone(),
+                                    local_path,
+                                    content,
+                                    dirty: false,
+                                };
+                                self.set_status(format!("Editing {remote_path} (built-in)"), false);
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Cannot open as text: {e}"), true);
+                            }
+                        },
+                        EditorChoice::Custom => {
+                            let cmd = self.custom_editor.trim().to_string();
+                            self.watcher.track(local_path.clone(), remote_path.clone());
+                            if let Err(e) = spawn_custom_editor(&cmd, &local_path) {
+                                self.set_status(format!("Editor '{cmd}' failed: {e}"), true);
+                            } else {
+                                self.set_status(
+                                    format!("Editing {remote_path} ({cmd}, auto-upload on save)"),
+                                    false,
+                                );
+                            }
+                        }
+                        EditorChoice::System => {
+                            self.watcher.track(local_path.clone(), remote_path.clone());
+                            match spawn_system_editor(&local_path) {
+                                Ok(used) => {
+                                    self.set_status(
+                                        format!("Editing {remote_path} ({used}, auto-upload on save)"),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    self.set_status(format!("No system editor worked: {e}"), true);
+                                }
+                            }
                         }
                     }
                 }
@@ -594,6 +663,12 @@ impl RustScpApp {
                 self.quick = site.clone();
                 self.connect_site(site);
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("?").on_hover_text("Help & Keybinds").clicked() {
+                    self.dialog = Dialog::Help;
+                }
+            });
         });
     }
 
@@ -882,19 +957,44 @@ impl RustScpApp {
                                         ctx_action = Some(("edit_system", i));
                                         ui.close();
                                     }
+                                    if ui.button("Open with custom editor...").clicked() {
+                                        ctx_action = Some(("edit_custom", i));
+                                        ui.close();
+                                    }
                                     ui.menu_button("Default editor", |ui| {
                                         if ui
-                                            .selectable_label(!self.use_builtin_editor, "System (Linux)")
+                                            .selectable_label(
+                                                self.editor_choice == EditorChoice::System,
+                                                "System (Linux)",
+                                            )
                                             .clicked()
                                         {
-                                            self.use_builtin_editor = false;
+                                            self.editor_choice = EditorChoice::System;
                                             ui.close();
                                         }
                                         if ui
-                                            .selectable_label(self.use_builtin_editor, "Built-in")
+                                            .selectable_label(
+                                                self.editor_choice == EditorChoice::BuiltIn,
+                                                "Built-in",
+                                            )
                                             .clicked()
                                         {
-                                            self.use_builtin_editor = true;
+                                            self.editor_choice = EditorChoice::BuiltIn;
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                self.editor_choice == EditorChoice::Custom,
+                                                if self.custom_editor.trim().is_empty() {
+                                                    "Custom...".to_string()
+                                                } else {
+                                                    format!("Custom ({})", self.custom_editor.trim())
+                                                },
+                                            )
+                                            .clicked()
+                                        {
+                                            self.dialog =
+                                                Dialog::EditorPrefs(self.custom_editor.clone());
                                             ui.close();
                                         }
                                     });
@@ -956,8 +1056,9 @@ impl RustScpApp {
             match action {
                 "download" => self.download_selected(),
                 "edit_default" => self.edit_remote_selected(None),
-                "edit_builtin" => self.edit_remote_selected(Some(true)),
-                "edit_system" => self.edit_remote_selected(Some(false)),
+                "edit_builtin" => self.edit_remote_selected(Some(EditorChoice::BuiltIn)),
+                "edit_system" => self.edit_remote_selected(Some(EditorChoice::System)),
+                "edit_custom" => self.edit_remote_selected(Some(EditorChoice::Custom)),
                 "rename" => {
                     if let Some(e) = self.remote_entries.get(i) {
                         self.dialog = Dialog::RemoteRename {
@@ -1048,6 +1149,95 @@ impl RustScpApp {
 
         match &mut self.dialog {
             Dialog::None => {}
+            Dialog::Help => {
+                let mut open = true;
+                egui::Window::new("Help & Keybinds")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(380.0)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("help_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Double-click dir").strong());
+                                ui.label("Open directory");
+                                ui.end_row();
+                                ui.label(RichText::new("Double-click file").strong());
+                                ui.label("Upload (local) / Edit (remote)");
+                                ui.end_row();
+                                ui.label(RichText::new("Right-click").strong());
+                                ui.label("File / folder actions & editor menu");
+                                ui.end_row();
+                                ui.label(RichText::new("Drag box").strong());
+                                ui.label("Multi-select files & folders");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl + Click").strong());
+                                ui.label("Toggle single item selection");
+                                ui.end_row();
+                                ui.label(RichText::new("Click outside").strong());
+                                ui.label("Clear selection");
+                                ui.end_row();
+                                ui.label(RichText::new("Drag & Drop").strong());
+                                ui.label("Drop OS files into app to upload");
+                                ui.end_row();
+                                ui.label(RichText::new("F5").strong());
+                                ui.label("Refresh local & remote panes");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl + S").strong());
+                                ui.label("Save & upload in built-in editor");
+                                ui.end_row();
+                                ui.label(RichText::new("Enter (path bar)").strong());
+                                ui.label("Navigate to path");
+                                ui.end_row();
+                            });
+                    });
+                if !open {
+                    close = true;
+                }
+            }
+            Dialog::EditorPrefs(cmd) => {
+                let mut open = true;
+                let mut save_it = false;
+                egui::Window::new("Custom Editor")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label("Command or path (e.g. code, zed, kate, gedit, gnome-text-editor):");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(cmd)
+                                    .hint_text("code")
+                                    .desired_width(220.0),
+                            );
+                            if ui.small_button("Browse...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                    *cmd = f.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Set as Default").clicked() && !cmd.trim().is_empty() {
+                                save_it = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if save_it {
+                    self.custom_editor = cmd.trim().to_string();
+                    self.editor_choice = EditorChoice::Custom;
+                    self.set_status(format!("Default editor: {}", self.custom_editor), false);
+                }
+                if !open {
+                    close = true;
+                }
+            }
             Dialog::EditSite { idx, draft } => {
                 let mut open = true;
                 let mut save_it = false;
@@ -1712,8 +1902,85 @@ impl eframe::App for RustScpApp {
                 );
             });
 
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.upload_paths(dropped);
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.refresh_local();
+            self.refresh_remote();
+        }
+
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering_files {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(20, 20, 20, 175),
+            );
+            painter.rect_stroke(
+                screen.shrink(14.0),
+                8.0,
+                Stroke::new(2.0, Color32::from_rgb(247, 76, 0)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Drop files to upload → {}", self.remote_dir),
+                egui::FontId::proportional(18.0),
+                Color32::WHITE,
+            );
+        }
+
         self.render_dialogs(&ctx);
     }
+}
+
+fn spawn_custom_editor(cmd: &str, path: &Path) -> std::io::Result<()> {
+    let mut parts = cmd.split_whitespace();
+    let Some(program) = parts.next() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty command",
+        ));
+    };
+    Command::new(program).args(parts).arg(path).spawn()?;
+    Ok(())
+}
+
+fn spawn_system_editor(path: &Path) -> std::io::Result<&'static str> {
+    let candidates = [
+        "xdg-open",
+        "gnome-text-editor",
+        "kate",
+        "kwrite",
+        "gedit",
+        "mousepad",
+        "code",
+    ];
+    let mut last_err = None;
+    for bin in candidates {
+        match Command::new(bin).arg(path).spawn() {
+            Ok(_) => return Ok(bin),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no editor found")
+    }))
 }
 
 fn apply_dark_theme(ctx: &egui::Context) {
