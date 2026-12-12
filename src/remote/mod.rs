@@ -191,6 +191,26 @@ async fn download_recursive(
     Ok(())
 }
 
+fn is_session_expired(err: &anyhow::Error) -> bool {
+    let s = format!("{err:#}").to_lowercase();
+    [
+        "eof",
+        "broken pipe",
+        "connection reset",
+        "connection aborted",
+        "closed",
+        "disconnect",
+        "channel",
+        "not connected",
+        "timed out",
+        "timeout",
+        "inactivity",
+        "send error",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
 pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: eframe::egui::Context) {
     let (async_tx, mut async_rx) = tmpsc::unbounded_channel::<RemoteCmd>();
 
@@ -276,13 +296,21 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                         send(UiEvent::Disconnected);
                     }
                     RemoteCmd::List(path) => {
-                        let Some(b) = backend.as_mut() else { continue };
+                        let Some(b) = backend.as_mut() else {
+                            send(UiEvent::SessionExpired("Session closed".to_string()));
+                            continue;
+                        };
                         match b.list(&path).await {
                             Ok(entries) => {
                                 send(UiEvent::Listed { path, entries });
                             }
                             Err(e) => {
-                                send(UiEvent::Error(format!("List failed: {e}")));
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                } else {
+                                    send(UiEvent::Error(format!("List failed: {e}")));
+                                }
                             }
                         }
                     }
@@ -301,6 +329,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                }
                                 send(UiEvent::TransferError {
                                     id: transfer_id,
                                     error: e.to_string(),
@@ -338,6 +370,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                }
                                 send(UiEvent::TransferError {
                                     id: transfer_id,
                                     error: e.to_string(),
@@ -370,6 +406,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 });
                             }
                             Err(e) => {
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                }
                                 send(UiEvent::TransferError {
                                     id: transfer_id,
                                     error: e.to_string(),
@@ -414,6 +454,10 @@ pub fn spawn_worker(cmd_rx: Receiver<RemoteCmd>, ev_tx: Sender<UiEvent>, ctx: ef
                                 }
                             }
                             Err(e) => {
+                                if is_session_expired(&e) {
+                                    backend = None;
+                                    send(UiEvent::SessionExpired(e.to_string()));
+                                }
                                 send(UiEvent::TransferError {
                                     id: transfer_id,
                                     error: e.to_string(),

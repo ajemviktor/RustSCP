@@ -24,6 +24,7 @@ enum EditorChoice {
 enum Dialog {
     None,
     Help,
+    SessionExpired(String),
     EditorPrefs(String),
     EditSite { idx: usize, draft: Site },
     RenameSite { idx: usize, name: String },
@@ -52,6 +53,7 @@ pub struct RustScpApp {
 
     connected_label: Option<String>,
     connecting: bool,
+    last_site: Option<Site>,
 
     local_dir: PathBuf,
     local_dir_input: String,
@@ -100,6 +102,7 @@ impl RustScpApp {
             site_menu_idx: None,
             connected_label: None,
             connecting: false,
+            last_site: None,
             local_dir,
             local_dir_input,
             local_entries: Vec::new(),
@@ -143,6 +146,7 @@ impl RustScpApp {
             return;
         }
         self.connecting = true;
+        self.last_site = Some(site.clone());
         self.set_status(format!("Connecting to {}:{}...", site.host, site.port), false);
         let _ = self.cmd_tx.send(RemoteCmd::Connect(site));
     }
@@ -453,6 +457,12 @@ impl RustScpApp {
                     if refresh_remote {
                         self.refresh_remote();
                     }
+                }
+                UiEvent::SessionExpired(reason) => {
+                    self.connecting = false;
+                    self.connected_label = None;
+                    self.dialog = Dialog::SessionExpired(reason.clone());
+                    self.set_status(format!("Session expired: {reason}"), true);
                 }
                 UiEvent::Error(e) => {
                     self.connecting = false;
@@ -1193,6 +1203,44 @@ impl RustScpApp {
                                 ui.end_row();
                             });
                     });
+                if !open {
+                    close = true;
+                }
+            }
+            Dialog::SessionExpired(reason) => {
+                let mut open = true;
+                let mut reconnect = false;
+                egui::Window::new("Session Expired")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label("A munkamenet lejárt vagy megszakadt.");
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(reason.as_str()).weak().small());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.last_site.is_some(),
+                                    egui::Button::new("Reconnect"),
+                                )
+                                .clicked()
+                            {
+                                reconnect = true;
+                                close = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if reconnect {
+                    if let Some(site) = self.last_site.clone() {
+                        self.connect_site(site);
+                    }
+                }
                 if !open {
                     close = true;
                 }

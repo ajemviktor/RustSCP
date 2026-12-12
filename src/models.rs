@@ -173,6 +173,7 @@ pub enum UiEvent {
         refresh_remote: bool,
         message: String,
     },
+    SessionExpired(String),
     Error(String),
 }
 
