@@ -78,8 +78,17 @@ pub struct RustScpApp {
     editor_choice: EditorChoice,
     custom_editor: String,
     pending_editors: HashMap<String, EditorChoice>,
+    internal_drag: Option<InternalDrag>,
+    local_pane_rect: egui::Rect,
+    remote_pane_rect: egui::Rect,
     watcher: EditWatcher,
     last_watch_poll: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InternalDrag {
+    LocalToRemote,
+    RemoteToLocal,
 }
 
 impl RustScpApp {
@@ -124,6 +133,9 @@ impl RustScpApp {
             editor_choice: EditorChoice::System,
             custom_editor: String::new(),
             pending_editors: HashMap::new(),
+            internal_drag: None,
+            local_pane_rect: egui::Rect::NOTHING,
+            remote_pane_rect: egui::Rect::NOTHING,
             watcher: EditWatcher::new(),
             last_watch_poll: Instant::now(),
         };
@@ -679,11 +691,12 @@ impl RustScpApp {
                 self.connect_site(site);
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("?").on_hover_text("Help & Keybinds").clicked() {
-                    self.dialog = Dialog::Help;
-                }
-            });
+            if ui.button("Editor").on_hover_text("Default editor settings").clicked() {
+                self.dialog = Dialog::EditorPrefs(self.custom_editor.clone());
+            }
+            if ui.button("Help").on_hover_text("Help & Keybinds").clicked() {
+                self.dialog = Dialog::Help;
+            }
         });
     }
 
@@ -771,6 +784,14 @@ impl RustScpApp {
                                 self.local_selected.clear();
                                 self.local_selected.insert(i);
                             }
+                            if resp.drag_started() {
+                                if !selected {
+                                    self.remote_selected.clear();
+                                    self.local_selected.clear();
+                                    self.local_selected.insert(i);
+                                }
+                                self.internal_drag = Some(InternalDrag::LocalToRemote);
+                            }
                             if resp.double_clicked() {
                                 if e.is_dir {
                                     open_dir = Some(e.name.clone());
@@ -820,14 +841,16 @@ impl RustScpApp {
                     });
             });
 
-        handle_drag_select(
-            ui,
-            pane_rect,
-            &row_rects,
-            &mut self.local_selected,
-            &mut self.remote_selected,
-            &mut self.local_drag_start,
-        );
+        if self.internal_drag.is_none() {
+            handle_drag_select(
+                ui,
+                pane_rect,
+                &row_rects,
+                &mut self.local_selected,
+                &mut self.remote_selected,
+                &mut self.local_drag_start,
+            );
+        }
 
         if ctx_mkdir {
             self.dialog = Dialog::LocalMkdir(String::new());
@@ -944,6 +967,14 @@ impl RustScpApp {
                                 self.remote_selected.clear();
                                 self.remote_selected.insert(i);
                             }
+                            if resp.drag_started() {
+                                if !selected {
+                                    self.local_selected.clear();
+                                    self.remote_selected.clear();
+                                    self.remote_selected.insert(i);
+                                }
+                                self.internal_drag = Some(InternalDrag::RemoteToLocal);
+                            }
                             if resp.double_clicked() {
                                 if e.is_dir {
                                     open_dir = Some(join_remote(&self.remote_dir, &e.name));
@@ -964,55 +995,22 @@ impl RustScpApp {
                                         ctx_action = Some(("edit_default", i));
                                         ui.close();
                                     }
-                                    if ui.button("Open with built-in editor").clicked() {
+                                    if ui.button("Edit (built-in)").clicked() {
                                         ctx_action = Some(("edit_builtin", i));
                                         ui.close();
                                     }
-                                    if ui.button("Open with system editor").clicked() {
+                                    if ui.button("Edit (system)").clicked() {
                                         ctx_action = Some(("edit_system", i));
                                         ui.close();
                                     }
-                                    if ui.button("Open with custom editor...").clicked() {
+                                    if ui.button("Edit (custom)...").clicked() {
                                         ctx_action = Some(("edit_custom", i));
                                         ui.close();
                                     }
-                                    ui.menu_button("Default editor", |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                self.editor_choice == EditorChoice::System,
-                                                "System (Linux)",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.editor_choice = EditorChoice::System;
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                self.editor_choice == EditorChoice::BuiltIn,
-                                                "Built-in",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.editor_choice = EditorChoice::BuiltIn;
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                self.editor_choice == EditorChoice::Custom,
-                                                if self.custom_editor.trim().is_empty() {
-                                                    "Custom...".to_string()
-                                                } else {
-                                                    format!("Custom ({})", self.custom_editor.trim())
-                                                },
-                                            )
-                                            .clicked()
-                                        {
-                                            self.dialog =
-                                                Dialog::EditorPrefs(self.custom_editor.clone());
-                                            ui.close();
-                                        }
-                                    });
+                                    if ui.button("Editor settings...").clicked() {
+                                        ctx_action = Some(("editor_prefs", i));
+                                        ui.close();
+                                    }
                                 }
                                 if ui.button("← Download").clicked() {
                                     ctx_action = Some(("download", i));
@@ -1054,14 +1052,16 @@ impl RustScpApp {
                     });
             });
 
-        handle_drag_select(
-            ui,
-            pane_rect,
-            &row_rects,
-            &mut self.remote_selected,
-            &mut self.local_selected,
-            &mut self.remote_drag_start,
-        );
+        if self.internal_drag.is_none() {
+            handle_drag_select(
+                ui,
+                pane_rect,
+                &row_rects,
+                &mut self.remote_selected,
+                &mut self.local_selected,
+                &mut self.remote_drag_start,
+            );
+        }
 
         if ctx_mkdir {
             self.dialog = Dialog::RemoteMkdir(String::new());
@@ -1074,6 +1074,9 @@ impl RustScpApp {
                 "edit_builtin" => self.edit_remote_selected(Some(EditorChoice::BuiltIn)),
                 "edit_system" => self.edit_remote_selected(Some(EditorChoice::System)),
                 "edit_custom" => self.edit_remote_selected(Some(EditorChoice::Custom)),
+                "editor_prefs" => {
+                    self.dialog = Dialog::EditorPrefs(self.custom_editor.clone());
+                }
                 "rename" => {
                     if let Some(e) = self.remote_entries.get(i) {
                         self.dialog = Dialog::RemoteRename {
@@ -1253,39 +1256,62 @@ impl RustScpApp {
             Dialog::EditorPrefs(cmd) => {
                 let mut open = true;
                 let mut save_it = false;
-                egui::Window::new("Custom Editor")
+                egui::Window::new("Editor Settings")
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
+                    .default_width(380.0)
                     .show(ctx, |ui| {
-                        ui.label("Command or path (e.g. code, zed, kate, gedit, gnome-text-editor):");
+                        ui.label(RichText::new("Default editor:").strong());
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::System,
+                            "System (Linux default: xdg-open / text editor)",
+                        );
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::BuiltIn,
+                            "Built-in dark text editor (Ctrl+S)",
+                        );
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::Custom,
+                            "Custom program",
+                        );
+                        ui.add_space(6.0);
+                        ui.label("Custom command / binary (e.g. code, zed, kate, gedit):");
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(cmd)
                                     .hint_text("code")
-                                    .desired_width(220.0),
+                                    .desired_width(240.0),
                             );
                             if ui.small_button("Browse...").clicked() {
                                 if let Some(f) = rfd::FileDialog::new().pick_file() {
                                     *cmd = f.to_string_lossy().to_string();
+                                    self.editor_choice = EditorChoice::Custom;
                                 }
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Set as Default").clicked() && !cmd.trim().is_empty() {
+                            if ui.button("Save").clicked() {
                                 save_it = true;
                                 close = true;
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button("Close").clicked() {
                                 close = true;
                             }
                         });
                     });
                 if save_it {
                     self.custom_editor = cmd.trim().to_string();
-                    self.editor_choice = EditorChoice::Custom;
-                    self.set_status(format!("Default editor: {}", self.custom_editor), false);
+                    let label = match self.editor_choice {
+                        EditorChoice::System => "System",
+                        EditorChoice::BuiltIn => "Built-in",
+                        EditorChoice::Custom => self.custom_editor.as_str(),
+                    };
+                    self.set_status(format!("Default editor: {label}"), false);
                 }
                 if !open {
                     close = true;
@@ -1946,6 +1972,8 @@ impl eframe::App for RustScpApp {
                     egui::pos2(sep_x + gap * 0.5, total.top()),
                     total.max,
                 );
+                self.local_pane_rect = left_rect;
+                self.remote_pane_rect = right_rect;
 
                 let line_col = if handle_resp.hovered() || handle_resp.dragged() {
                     Color32::from_rgb(120, 120, 130)
@@ -1981,6 +2009,52 @@ impl eframe::App for RustScpApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh_local();
             self.refresh_remote();
+        }
+
+        if let Some(drag) = self.internal_drag {
+            let (down, released, pos) = ctx.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                )
+            });
+            let (target_rect, label) = match drag {
+                InternalDrag::LocalToRemote => (self.remote_pane_rect, "Drop to upload →"),
+                InternalDrag::RemoteToLocal => (self.local_pane_rect, "← Drop to download"),
+            };
+            if let Some(p) = pos {
+                if down && target_rect.contains(p) {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("internal_drop"),
+                    ));
+                    painter.rect_stroke(
+                        target_rect.shrink(2.0),
+                        4.0,
+                        Stroke::new(2.0, Color32::from_rgb(247, 76, 0)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        p + Vec2::new(14.0, -14.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(255, 160, 80),
+                    );
+                }
+                if released {
+                    if target_rect.contains(p) {
+                        match drag {
+                            InternalDrag::LocalToRemote => self.upload_selected(),
+                            InternalDrag::RemoteToLocal => self.download_selected(),
+                        }
+                    }
+                    self.internal_drag = None;
+                }
+            } else if !down {
+                self.internal_drag = None;
+            }
         }
 
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
