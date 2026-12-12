@@ -1371,16 +1371,8 @@ impl RustScpApp {
     fn render_dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
 
-        if !matches!(self.dialog, Dialog::None) {
-            let screen = ctx.content_rect();
-            let bp = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::unique("modal_dim"),
-            ));
-            bp.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            }
+        if !matches!(self.dialog, Dialog::None) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
         }
 
         match &mut self.dialog {
@@ -1884,6 +1876,7 @@ impl RustScpApp {
                     });
             }
             Dialog::RemoteDelete { path, is_dir, name } => {
+                let mut do_del = false;
                 egui::Window::new("Delete Remote")
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .collapsible(false)
@@ -1892,10 +1885,7 @@ impl RustScpApp {
                         ui.label(format!("Delete '{name}'?"));
                         ui.horizontal(|ui| {
                             if ui.button("Delete").clicked() {
-                                let _ = self.cmd_tx.send(RemoteCmd::Delete {
-                                    path: path.clone(),
-                                    is_dir: *is_dir,
-                                });
+                                do_del = true;
                                 close = true;
                             }
                             if ui.button("Cancel").clicked() {
@@ -1903,6 +1893,24 @@ impl RustScpApp {
                             }
                         });
                     });
+                if do_del {
+                    if self.remote_selected.len() > 1 {
+                        let indices: Vec<usize> = self.remote_selected.iter().copied().collect();
+                        for idx in indices {
+                            if let Some(e) = self.remote_entries.get(idx) {
+                                let _ = self.cmd_tx.send(RemoteCmd::Delete {
+                                    path: join_remote(&self.remote_dir, &e.name),
+                                    is_dir: e.is_dir,
+                                });
+                            }
+                        }
+                    } else {
+                        let _ = self.cmd_tx.send(RemoteCmd::Delete {
+                            path: path.clone(),
+                            is_dir: *is_dir,
+                        });
+                    }
+                }
             }
             Dialog::LocalMkdir(name) => {
                 let mut created = false;
@@ -1962,7 +1970,20 @@ impl RustScpApp {
                         ui.label(format!("Delete '{name}'?"));
                         ui.horizontal(|ui| {
                             if ui.button("Delete").clicked() {
-                                if path.is_dir() {
+                                if self.local_selected.len() > 1 {
+                                    let indices: Vec<usize> =
+                                        self.local_selected.iter().copied().collect();
+                                    for idx in indices {
+                                        if let Some(e) = self.local_entries.get(idx) {
+                                            let p = self.local_dir.join(&e.name);
+                                            if p.is_dir() {
+                                                let _ = fs::remove_dir_all(&p);
+                                            } else {
+                                                let _ = fs::remove_file(&p);
+                                            }
+                                        }
+                                    }
+                                } else if path.is_dir() {
                                     let _ = fs::remove_dir_all(path.as_path());
                                 } else {
                                     let _ = fs::remove_file(path.as_path());
@@ -2320,6 +2341,40 @@ impl eframe::App for RustScpApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh_local();
             self.refresh_remote();
+        }
+
+        if matches!(self.dialog, Dialog::None)
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Delete))
+        {
+            if let Some(&idx) = self.remote_selected.iter().next() {
+                if let Some(e) = self.remote_entries.get(idx) {
+                    let count = self.remote_selected.len();
+                    let label = if count > 1 {
+                        format!("{count} selected items")
+                    } else {
+                        e.name.clone()
+                    };
+                    self.dialog = Dialog::RemoteDelete {
+                        path: join_remote(&self.remote_dir, &e.name),
+                        is_dir: e.is_dir,
+                        name: label,
+                    };
+                }
+            } else if let Some(&idx) = self.local_selected.iter().next() {
+                if let Some(e) = self.local_entries.get(idx) {
+                    let count = self.local_selected.len();
+                    let label = if count > 1 {
+                        format!("{count} selected items")
+                    } else {
+                        e.name.clone()
+                    };
+                    self.dialog = Dialog::LocalDelete {
+                        path: self.local_dir.join(&e.name),
+                        name: label,
+                    };
+                }
+            }
         }
 
         if let Some(drag) = self.internal_drag {
