@@ -691,12 +691,89 @@ impl RustScpApp {
                 self.connect_site(site);
             }
 
-            if ui.button("Editor").on_hover_text("Default editor settings").clicked() {
-                self.dialog = Dialog::EditorPrefs(self.custom_editor.clone());
-            }
-            if ui.button("Help").on_hover_text("Help & Keybinds").clicked() {
-                self.dialog = Dialog::Help;
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let help_resp = ui.button("Help");
+                egui::Popup::menu(&help_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(340.0);
+                        ui.label(RichText::new("Help & Keybinds").strong());
+                        ui.separator();
+                        egui::Grid::new("help_popup_grid")
+                            .num_columns(2)
+                            .spacing([16.0, 5.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Double-click dir").strong());
+                                ui.label("Open directory");
+                                ui.end_row();
+                                ui.label(RichText::new("Double-click file").strong());
+                                ui.label("Upload (local) / Edit (remote)");
+                                ui.end_row();
+                                ui.label(RichText::new("Drag item ↔ pane").strong());
+                                ui.label("Upload / Download");
+                                ui.end_row();
+                                ui.label(RichText::new("Drag empty area").strong());
+                                ui.label("Multi-select box");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl + Click").strong());
+                                ui.label("Toggle single selection");
+                                ui.end_row();
+                                ui.label(RichText::new("Click outside").strong());
+                                ui.label("Clear selection");
+                                ui.end_row();
+                                ui.label(RichText::new("Right-click").strong());
+                                ui.label("File / folder actions");
+                                ui.end_row();
+                                ui.label(RichText::new("F5").strong());
+                                ui.label("Refresh both panes");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl + S").strong());
+                                ui.label("Save in built-in editor");
+                                ui.end_row();
+                                ui.label(RichText::new("Enter (path bar)").strong());
+                                ui.label("Navigate to path");
+                                ui.end_row();
+                            });
+                    });
+
+                let ed_resp = ui.button("Editor");
+                egui::Popup::menu(&ed_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(300.0);
+                        ui.label(RichText::new("Default editor").strong());
+                        ui.separator();
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::System,
+                            "System (Linux default)",
+                        );
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::BuiltIn,
+                            "Built-in dark editor (Ctrl+S)",
+                        );
+                        ui.radio_value(
+                            &mut self.editor_choice,
+                            EditorChoice::Custom,
+                            "Custom program",
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.custom_editor)
+                                    .hint_text("code, zed, kate, gedit...")
+                                    .desired_width(190.0),
+                            );
+                            if ui.small_button("Browse...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                    self.custom_editor = f.to_string_lossy().to_string();
+                                    self.editor_choice = EditorChoice::Custom;
+                                }
+                            }
+                        });
+                    });
+            });
         });
     }
 
@@ -841,7 +918,10 @@ impl RustScpApp {
                     });
             });
 
-        if self.internal_drag.is_none() {
+        let dialog_open = !matches!(self.dialog, Dialog::None);
+        if dialog_open {
+            self.local_drag_start = None;
+        } else if self.internal_drag.is_none() {
             handle_drag_select(
                 ui,
                 pane_rect,
@@ -849,6 +929,8 @@ impl RustScpApp {
                 &mut self.local_selected,
                 &mut self.remote_selected,
                 &mut self.local_drag_start,
+                &mut self.internal_drag,
+                InternalDrag::LocalToRemote,
             );
         }
 
@@ -1052,7 +1134,10 @@ impl RustScpApp {
                     });
             });
 
-        if self.internal_drag.is_none() {
+        let dialog_open = !matches!(self.dialog, Dialog::None);
+        if dialog_open {
+            self.remote_drag_start = None;
+        } else if self.internal_drag.is_none() {
             handle_drag_select(
                 ui,
                 pane_rect,
@@ -1060,6 +1145,8 @@ impl RustScpApp {
                 &mut self.remote_selected,
                 &mut self.local_selected,
                 &mut self.remote_drag_start,
+                &mut self.internal_drag,
+                InternalDrag::RemoteToLocal,
             );
         }
 
@@ -1694,6 +1781,8 @@ fn handle_drag_select(
     selected: &mut HashSet<usize>,
     other_selected: &mut HashSet<usize>,
     drag_start: &mut Option<egui::Pos2>,
+    internal_drag: &mut Option<InternalDrag>,
+    drag_kind: InternalDrag,
 ) {
     let (primary_pressed, primary_down, pos, ctrl) = ui.input(|i| {
         (
@@ -1707,11 +1796,20 @@ fn handle_drag_select(
     if primary_pressed {
         if let Some(p) = pos {
             if pane_rect.contains(p) {
-                *drag_start = Some(p);
-                let hit_text = row_rects.iter().any(|&(_, _, tr)| tr.contains(p));
-                if !hit_text && !ctrl {
-                    selected.clear();
-                    other_selected.clear();
+                if let Some(&(idx, _, _)) = row_rects.iter().find(|&&(_, _, tr)| tr.contains(p)) {
+                    if !selected.contains(&idx) && !ctrl {
+                        other_selected.clear();
+                        selected.clear();
+                        selected.insert(idx);
+                    }
+                    *internal_drag = Some(drag_kind);
+                    *drag_start = None;
+                } else {
+                    *drag_start = Some(p);
+                    if !ctrl {
+                        selected.clear();
+                        other_selected.clear();
+                    }
                 }
             }
         }
