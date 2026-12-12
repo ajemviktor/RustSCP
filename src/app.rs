@@ -21,6 +21,14 @@ enum EditorChoice {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortCol {
+    Name,
+    Size,
+    Perm,
+    Modified,
+}
+
 enum Dialog {
     None,
     Help,
@@ -89,6 +97,13 @@ pub struct RustScpApp {
     remote_up_rect: egui::Rect,
     local_folder_rects: Vec<(String, egui::Rect)>,
     remote_folder_rects: Vec<(String, egui::Rect)>,
+    sort_col: SortCol,
+    sort_asc: bool,
+    filter_text: String,
+    hide_hidden: bool,
+    compare_dirs: bool,
+    sync_browse: bool,
+    queue_open: bool,
     watcher: EditWatcher,
     last_watch_poll: Instant,
 }
@@ -150,6 +165,13 @@ impl RustScpApp {
             remote_up_rect: egui::Rect::NOTHING,
             local_folder_rects: Vec::new(),
             remote_folder_rects: Vec::new(),
+            sort_col: SortCol::Name,
+            sort_asc: true,
+            filter_text: String::new(),
+            hide_hidden: false,
+            compare_dirs: false,
+            sync_browse: false,
+            queue_open: false,
             watcher: EditWatcher::new(),
             last_watch_poll: Instant::now(),
         };
@@ -184,6 +206,75 @@ impl RustScpApp {
         let _ = self.cmd_tx.send(RemoteCmd::Disconnect);
     }
 
+    fn sort_entries(&self, entries: &mut [FileEntry]) {
+        let col = self.sort_col;
+        let asc = self.sort_asc;
+        entries.sort_by(|a, b| {
+            let dir_cmp = b.is_dir.cmp(&a.is_dir);
+            if dir_cmp != std::cmp::Ordering::Equal {
+                return dir_cmp;
+            }
+            let ord = match col {
+                SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortCol::Size => a.size.cmp(&b.size),
+                SortCol::Perm => a.mode.unwrap_or(0).cmp(&b.mode.unwrap_or(0)),
+                SortCol::Modified => a.modified.unwrap_or(0).cmp(&b.modified.unwrap_or(0)),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+    }
+
+    fn toggle_sort(&mut self, col: SortCol) {
+        if self.sort_col == col {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_col = col;
+            self.sort_asc = true;
+        }
+        let mut l = std::mem::take(&mut self.local_entries);
+        self.sort_entries(&mut l);
+        self.local_entries = l;
+        let mut r = std::mem::take(&mut self.remote_entries);
+        self.sort_entries(&mut r);
+        self.remote_entries = r;
+    }
+
+    fn entry_visible(&self, name: &str) -> bool {
+        if self.hide_hidden && name.starts_with('.') {
+            return false;
+        }
+        let q = self.filter_text.trim();
+        if q.is_empty() {
+            return true;
+        }
+        name.to_lowercase().contains(&q.to_lowercase())
+    }
+
+    fn compare_color(&self, entry: &FileEntry, is_local: bool) -> Option<Color32> {
+        if !self.compare_dirs || self.connected_label.is_none() {
+            return None;
+        }
+        let other = if is_local {
+            &self.remote_entries
+        } else {
+            &self.local_entries
+        };
+        let Some(match_e) = other.iter().find(|o| o.name == entry.name && o.is_dir == entry.is_dir) else {
+            return Some(Color32::from_rgb(235, 195, 85));
+        };
+        if !entry.is_dir {
+            if entry.size != match_e.size {
+                return Some(Color32::from_rgb(235, 110, 110));
+            }
+            if let (Some(a), Some(b)) = (entry.modified, match_e.modified) {
+                if a > b + 2 {
+                    return Some(Color32::from_rgb(120, 215, 140));
+                }
+            }
+        }
+        None
+    }
+
     fn refresh_local(&mut self) {
         let mut entries = Vec::new();
         if let Ok(rd) = fs::read_dir(&self.local_dir) {
@@ -207,11 +298,7 @@ impl RustScpApp {
                 });
             }
         }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        self.sort_entries(&mut entries);
         self.local_entries = entries;
         self.local_selected.clear();
         self.local_dir_input = self.local_dir.to_string_lossy().to_string();
@@ -386,7 +473,8 @@ impl RustScpApp {
                     self.remote_selected.clear();
                     self.set_status("Disconnected", false);
                 }
-                UiEvent::Listed { path, entries } => {
+                UiEvent::Listed { path, mut entries } => {
+                    self.sort_entries(&mut entries);
                     self.remote_dir = path.clone();
                     self.remote_dir_input = path;
                     self.remote_entries = entries;
@@ -797,6 +885,45 @@ impl RustScpApp {
                             }
                         });
                     });
+
+                let tools_label = if self.compare_dirs || self.sync_browse || !self.filter_text.is_empty() || self.hide_hidden {
+                    "Tools •"
+                } else {
+                    "Tools"
+                };
+                let tools_resp = ui.button(tools_label);
+                egui::Popup::menu(&tools_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(260.0);
+                        ui.label(RichText::new("Filter & View").strong());
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter_text)
+                                    .hint_text("Filter filename...")
+                                    .desired_width(180.0),
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.filter_text.clear();
+                            }
+                        });
+                        ui.checkbox(&mut self.hide_hidden, "Hide hidden files (.*)");
+                        ui.separator();
+                        ui.label(RichText::new("WinSCP / FileZilla").strong());
+                        ui.checkbox(&mut self.compare_dirs, "Compare directories (color)");
+                        if self.compare_dirs {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("■").color(Color32::from_rgb(235, 195, 85)));
+                                ui.label(RichText::new("Only one side").small().weak());
+                                ui.label(RichText::new("■").color(Color32::from_rgb(120, 215, 140)));
+                                ui.label(RichText::new("Newer").small().weak());
+                                ui.label(RichText::new("■").color(Color32::from_rgb(235, 110, 110)));
+                                ui.label(RichText::new("Diff size").small().weak());
+                            });
+                        }
+                        ui.checkbox(&mut self.sync_browse, "Synchronized browsing");
+                    });
             });
         });
     }
@@ -840,6 +967,10 @@ impl RustScpApp {
                 if let Some(p) = self.local_dir.parent().map(|p| p.to_path_buf()) {
                     self.local_dir = p;
                     self.refresh_local();
+                    if self.sync_browse && self.connected_label.is_some() {
+                        let rp = parent_remote(&self.remote_dir);
+                        let _ = self.cmd_tx.send(RemoteCmd::List(rp));
+                    }
                 }
             }
             if icon_button(ui, true, NavIcon::Refresh, "Refresh").clicked() {
@@ -893,6 +1024,7 @@ impl RustScpApp {
                 ui.close();
             }
         });
+        let mut click_sort: Option<SortCol> = None;
         let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
             Vec::with_capacity(self.local_entries.len());
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -906,17 +1038,36 @@ impl RustScpApp {
                     .spacing([12.0, 3.0])
                     .min_col_width(50.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Name").weak());
-                        ui.label(RichText::new("Size").weak());
-                        ui.label(RichText::new("Modified").weak());
+                        for (col, title) in [
+                            (SortCol::Name, "Name"),
+                            (SortCol::Size, "Size"),
+                            (SortCol::Modified, "Modified"),
+                        ] {
+                            let label = if self.sort_col == col {
+                                format!("{title} {}", if self.sort_asc { "▲" } else { "▼" })
+                            } else {
+                                title.to_string()
+                            };
+                            if ui.selectable_label(false, RichText::new(label).weak()).clicked() {
+                                click_sort = Some(col);
+                            }
+                        }
                         ui.end_row();
 
                         let connected = self.connected_label.is_some();
                         for (i, e) in self.local_entries.iter().enumerate() {
+                            if !self.entry_visible(&e.name) {
+                                continue;
+                            }
                             let selected = self.local_selected.contains(&i);
+                            let name_color = self.compare_color(e, true);
+                            let name_rt = match name_color {
+                                Some(c) => RichText::new(&e.name).color(c),
+                                None => RichText::new(&e.name),
+                            };
                             let resp = ui.horizontal(|ui| {
                                 draw_entry_icon(ui, e.is_dir, &e.name);
-                                ui.selectable_label(selected, &e.name)
+                                ui.selectable_label(selected, name_rt)
                             }).inner;
                             let row_rect = egui::Rect::from_min_max(
                                 egui::pos2(pane_rect.left(), resp.rect.top()),
@@ -1002,6 +1153,10 @@ impl RustScpApp {
                     });
             });
 
+        if let Some(col) = click_sort {
+            self.toggle_sort(col);
+        }
+
         let dialog_open = !matches!(self.dialog, Dialog::None);
         if dialog_open {
             self.local_drag_start = None;
@@ -1046,8 +1201,14 @@ impl RustScpApp {
                 _ => {}
             }
         } else if let Some(name) = open_dir {
-            self.local_dir = self.local_dir.join(name);
+            self.local_dir = self.local_dir.join(&name);
             self.refresh_local();
+            if self.sync_browse && self.connected_label.is_some() {
+                if self.remote_entries.iter().any(|e| e.is_dir && e.name == name) {
+                    let rp = join_remote(&self.remote_dir, &name);
+                    let _ = self.cmd_tx.send(RemoteCmd::List(rp));
+                }
+            }
         } else if do_upload {
             self.upload_selected();
         }
@@ -1063,6 +1224,12 @@ impl RustScpApp {
             if up_resp.clicked() {
                 let p = parent_remote(&self.remote_dir);
                 let _ = self.cmd_tx.send(RemoteCmd::List(p));
+                if self.sync_browse {
+                    if let Some(lp) = self.local_dir.parent().map(|x| x.to_path_buf()) {
+                        self.local_dir = lp;
+                        self.refresh_local();
+                    }
+                }
             }
             if icon_button(ui, connected, NavIcon::Refresh, "Refresh").clicked() {
                 self.refresh_remote();
@@ -1114,6 +1281,7 @@ impl RustScpApp {
                 ui.close();
             }
         });
+        let mut click_sort: Option<SortCol> = None;
         let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
             Vec::with_capacity(self.remote_entries.len());
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -1127,17 +1295,36 @@ impl RustScpApp {
                     .spacing([12.0, 3.0])
                     .min_col_width(44.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Name").weak());
-                        ui.label(RichText::new("Size").weak());
-                        ui.label(RichText::new("Perm").weak());
-                        ui.label(RichText::new("Modified").weak());
+                        for (col, title) in [
+                            (SortCol::Name, "Name"),
+                            (SortCol::Size, "Size"),
+                            (SortCol::Perm, "Perm"),
+                            (SortCol::Modified, "Modified"),
+                        ] {
+                            let label = if self.sort_col == col {
+                                format!("{title} {}", if self.sort_asc { "▲" } else { "▼" })
+                            } else {
+                                title.to_string()
+                            };
+                            if ui.selectable_label(false, RichText::new(label).weak()).clicked() {
+                                click_sort = Some(col);
+                            }
+                        }
                         ui.end_row();
 
                         for (i, e) in self.remote_entries.iter().enumerate() {
+                            if !self.entry_visible(&e.name) {
+                                continue;
+                            }
                             let selected = self.remote_selected.contains(&i);
+                            let name_color = self.compare_color(e, false);
+                            let name_rt = match name_color {
+                                Some(c) => RichText::new(&e.name).color(c),
+                                None => RichText::new(&e.name),
+                            };
                             let resp = ui.horizontal(|ui| {
                                 draw_entry_icon(ui, e.is_dir, &e.name);
-                                ui.selectable_label(selected, &e.name)
+                                ui.selectable_label(selected, name_rt)
                             }).inner;
                             let row_rect = egui::Rect::from_min_max(
                                 egui::pos2(pane_rect.left(), resp.rect.top()),
@@ -1267,6 +1454,10 @@ impl RustScpApp {
             );
         }
 
+        if let Some(col) = click_sort {
+            self.toggle_sort(col);
+        }
+
         if ctx_mkdir {
             self.dialog = Dialog::RemoteMkdir(String::new());
         } else if ctx_remote_new_file {
@@ -1314,13 +1505,75 @@ impl RustScpApp {
                 _ => {}
             }
         } else if let Some(path) = open_dir {
+            let name = crate::models::remote_file_name(&path).to_string();
             let _ = self.cmd_tx.send(RemoteCmd::List(path));
+            if self.sync_browse {
+                let candidate = self.local_dir.join(name);
+                if candidate.is_dir() {
+                    self.local_dir = candidate;
+                    self.refresh_local();
+                }
+            }
         } else if do_edit {
             self.edit_remote_selected(None);
         }
     }
 
     fn render_bottom_bar(&mut self, ui: &mut egui::Ui) {
+        if self.queue_open {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TRANSFER QUEUE").strong().small());
+                if ui.small_button("Clear finished").clicked() {
+                    self.transfers
+                        .retain(|t| matches!(t.status, TransferStatus::Running));
+                }
+                if ui.small_button("Hide").clicked() {
+                    self.queue_open = false;
+                }
+            });
+            ui.separator();
+            if self.transfers.is_empty() {
+                ui.label(RichText::new("Queue is empty").weak().small());
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("queue_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for t in self.transfers.iter().rev() {
+                            ui.horizontal(|ui| {
+                                let arrow = match t.direction {
+                                    TransferDir::Upload => "↑",
+                                    TransferDir::Download => "↓",
+                                };
+                                let frac = if t.total > 0 {
+                                    (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+                                } else if matches!(t.status, TransferStatus::Done) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                let (st_txt, col) = match &t.status {
+                                    TransferStatus::Running => (
+                                        format!("{}/{}", format_size(t.done), format_size(t.total)),
+                                        Color32::from_gray(200),
+                                    ),
+                                    TransferStatus::Done => {
+                                        ("Done".to_string(), Color32::from_rgb(120, 215, 140))
+                                    }
+                                    TransferStatus::Error(e) => {
+                                        (e.clone(), Color32::from_rgb(235, 95, 95))
+                                    }
+                                };
+                                ui.label(RichText::new(format!("{arrow} {}", t.label)).small());
+                                ui.add(egui::ProgressBar::new(frac).desired_width(120.0));
+                                ui.label(RichText::new(st_txt).small().color(col));
+                            });
+                        }
+                    });
+            }
+            ui.separator();
+        }
+
         ui.horizontal(|ui| {
             let col = if self.status_error {
                 Color32::from_rgb(235, 95, 95)
@@ -1329,14 +1582,28 @@ impl RustScpApp {
             };
             ui.label(RichText::new(&self.status).color(col).small());
 
-            if let Some(t) = self
-                .transfers
-                .iter()
-                .rev()
-                .find(|x| matches!(x.status, TransferStatus::Running))
-                .or_else(|| self.transfers.last())
-            {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let active = self
+                    .transfers
+                    .iter()
+                    .filter(|t| matches!(t.status, TransferStatus::Running))
+                    .count();
+                let qlabel = if active > 0 {
+                    format!("Queue ({active} active)")
+                } else {
+                    format!("Queue ({})", self.transfers.len())
+                };
+                if ui.small_button(qlabel).clicked() {
+                    self.queue_open = !self.queue_open;
+                }
+
+                if let Some(t) = self
+                    .transfers
+                    .iter()
+                    .rev()
+                    .find(|x| matches!(x.status, TransferStatus::Running))
+                    .or_else(|| self.transfers.last())
+                {
                     let frac = if t.total > 0 {
                         (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
                     } else if matches!(t.status, TransferStatus::Done) {
@@ -1360,11 +1627,11 @@ impl RustScpApp {
                     };
                     ui.add(
                         egui::ProgressBar::new(frac)
-                            .desired_width(240.0)
+                            .desired_width(220.0)
                             .text(text),
                     );
-                });
-            }
+                }
+            });
         });
     }
 
