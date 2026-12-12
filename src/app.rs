@@ -857,7 +857,28 @@ impl RustScpApp {
         let mut do_upload = false;
         let mut ctx_action: Option<(&str, usize)> = None;
         let mut ctx_mkdir = false;
+        let mut ctx_local_new_file = false;
         let mut ctx_refresh = false;
+        let bg_local = ui.interact(
+            pane_rect,
+            ui.scope_id().with("local_bg_ctx"),
+            egui::Sense::click(),
+        );
+        bg_local.context_menu(|ui| {
+            if ui.button("New directory").clicked() {
+                ctx_mkdir = true;
+                ui.close();
+            }
+            if ui.button("New text file").clicked() {
+                ctx_local_new_file = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                ctx_refresh = true;
+                ui.close();
+            }
+        });
         let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
             Vec::with_capacity(self.local_entries.len());
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -983,28 +1004,6 @@ impl RustScpApp {
             );
         }
 
-        let mut ctx_local_new_file = false;
-        let bg_local = ui.interact(
-            pane_rect,
-            ui.scope_id().with("local_bg_ctx"),
-            egui::Sense::click(),
-        );
-        bg_local.context_menu(|ui| {
-            if ui.button("New directory").clicked() {
-                ctx_mkdir = true;
-                ui.close();
-            }
-            if ui.button("New text file").clicked() {
-                ctx_local_new_file = true;
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                ctx_refresh = true;
-                ui.close();
-            }
-        });
-
         if ctx_mkdir {
             self.dialog = Dialog::LocalMkdir(String::new());
         } else if ctx_local_new_file {
@@ -1079,7 +1078,28 @@ impl RustScpApp {
         let mut do_edit = false;
         let mut ctx_action: Option<(&str, usize)> = None;
         let mut ctx_mkdir = false;
+        let mut ctx_remote_new_file = false;
         let mut ctx_refresh = false;
+        let bg_remote = ui.interact(
+            pane_rect,
+            ui.scope_id().with("remote_bg_ctx"),
+            egui::Sense::click(),
+        );
+        bg_remote.context_menu(|ui| {
+            if ui.button("New directory").clicked() {
+                ctx_mkdir = true;
+                ui.close();
+            }
+            if ui.button("New text file").clicked() {
+                ctx_remote_new_file = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                ctx_refresh = true;
+                ui.close();
+            }
+        });
         let mut row_rects: Vec<(usize, egui::Rect, egui::Rect)> =
             Vec::with_capacity(self.remote_entries.len());
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -1232,28 +1252,6 @@ impl RustScpApp {
                 InternalDrag::RemoteToLocal,
             );
         }
-
-        let mut ctx_remote_new_file = false;
-        let bg_remote = ui.interact(
-            pane_rect,
-            ui.scope_id().with("remote_bg_ctx"),
-            egui::Sense::click(),
-        );
-        bg_remote.context_menu(|ui| {
-            if ui.button("New directory").clicked() {
-                ctx_mkdir = true;
-                ui.close();
-            }
-            if ui.button("New text file").clicked() {
-                ctx_remote_new_file = true;
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                ctx_refresh = true;
-                ui.close();
-            }
-        });
 
         if ctx_mkdir {
             self.dialog = Dialog::RemoteMkdir(String::new());
